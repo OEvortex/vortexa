@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from vortexa.core.indexer import CodebaseIndexer
+from vortexa.storage.chunk_log import ChunkLog
 
 
 class FakeEmbedder:
@@ -231,3 +232,51 @@ def test_randomized_mutations_match_a_full_rebuild(tmp_path: Path) -> None:
     assert set(incremental) == set(expected)
     assert incremental == expected
     assert indexer.vector_store.size == len(indexer.chunks)
+
+
+def test_legacy_formats_are_upgraded_in_one_run(tmp_path: Path, monkeypatch) -> None:
+    """A float32 / uncompressed index compacts itself on the next run."""
+    import msgpack
+    import numpy as np
+
+    from vortexa.storage.vector_store import VectorStore
+
+    monkeypatch.delenv("VORTEXA_COMPRESS_CHUNKS", raising=False)
+    root = tmp_path / "repo"
+    root.mkdir()
+    for i in range(4):
+        (root / f"m{i}.py").write_text("\n".join(f"def f{i}_{j}(): pass" for j in range(30)))
+
+    index_dir = tmp_path / "idx"
+    indexer = CodebaseIndexer(root=root, index_dir=index_dir)
+    indexer.index()
+
+    # Rewrite storage as an older index: float32 vectors, headerless log.
+    bin_path = index_dir / "vectors.bin"
+    vectors = VectorStore.load(index_dir)._vectors  # noqa: SLF001 - test fixture
+    import struct
+
+    with open(bin_path, "wb") as handle:
+        handle.write(struct.pack("<4sIQ", b"VTXV", vectors.shape[1], len(vectors)))
+        handle.write(np.ascontiguousarray(vectors, dtype=np.float32).tobytes())
+    log_path = index_dir / "chunks.log"
+    rows = ChunkLog(index_dir).read()
+    assert rows is not None
+    with open(log_path, "wb") as handle:
+        for row in rows:
+            handle.write(msgpack.packb(row, use_bin_type=True))
+
+    legacy_log = log_path.stat().st_size
+    legacy_vectors = bin_path.stat().st_size
+
+    CodebaseIndexer(root=root, index_dir=index_dir).index()
+    assert bin_path.read_bytes()[:4] == b"VTV8"
+    assert log_path.read_bytes()[:4] == b"VTCL"
+    assert log_path.stat().st_size < legacy_log
+    assert bin_path.stat().st_size < legacy_vectors
+
+    # The upgrade must not repeat on every run.
+    before = log_path.read_bytes()
+    stamp = log_path.stat().st_mtime_ns
+    CodebaseIndexer(root=root, index_dir=index_dir).index()
+    assert log_path.read_bytes() == before and log_path.stat().st_mtime_ns == stamp

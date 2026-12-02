@@ -1374,6 +1374,7 @@ class CodebaseIndexer:
                 txn.put(b"scan_ns", str(self._scan_wall_ns).encode(), db=meta_db)
         finally:
             env.close()
+
         self._dirty_stats = set()
 
     def _save_state(self) -> None:
@@ -1384,7 +1385,8 @@ class CodebaseIndexer:
         """
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self._ensure_gitignore()
-        full = self._needs_full_save
+        # A log written with another codec is rewritten once, then appended to.
+        full = self._needs_full_save or self.chunk_log.codec_outdated(self.index_dir / "chunks.log")
         dirty_chunks = None if full else self._dirty_chunk_ids
         removed_chunks = set() if full else self._removed_chunk_ids
 
@@ -1458,6 +1460,10 @@ class CodebaseIndexer:
         finally:
             env.close()
 
+        self._compact_state_lmdb(lmdb_path)
+        if full:
+            self._prune_legacy_artifacts()
+
         self._dirty_chunk_ids = set()
         self._removed_chunk_ids = set()
         self._dirty_files = set()
@@ -1465,6 +1471,99 @@ class CodebaseIndexer:
         self._removed_files = set()
         self._needs_full_save = False
         self._state_loaded = True
+
+    def _has_legacy_artifacts(self) -> bool:
+        """True when files from an older index layout are still on disk."""
+        if (self.index_dir / "trigram").exists() or (self.index_dir / "vectors.npy").exists():
+            return True
+        if self.bm25_index.backend == "tantivy":
+            return any(
+                entry.is_file() and not entry.name.startswith("tantivy")
+                for entry in (self.index_dir / "bm25").glob("*")
+            )
+        return False
+
+    def _prune_legacy_artifacts(self) -> None:
+        """Delete index files that only older versions wrote.
+
+        ``trigram/`` (a fuzzy-match cache), ``vectors.npy`` (the float32 matrix)
+        and the bm25s tables are dead weight once the current format is in use:
+        they are never read again, but they are never overwritten either.
+        """
+        import shutil
+
+        legacy_trigram = self.index_dir / "trigram"
+        if legacy_trigram.exists():
+            shutil.rmtree(legacy_trigram, ignore_errors=True)
+            logger.debug("Removed legacy trigram cache")
+
+        legacy_vectors = self.index_dir / "vectors.npy"
+        if legacy_vectors.exists():
+            legacy_vectors.unlink(missing_ok=True)
+            logger.debug("Removed legacy vectors.npy")
+
+        if self.bm25_index.backend == "tantivy":
+            for entry in (self.index_dir / "bm25").glob("*"):
+                if entry.is_file() and not entry.name.startswith("tantivy"):
+                    entry.unlink(missing_ok=True)
+                    logger.debug("Removed legacy lexical file %s", entry.name)
+
+    def _compact_state_lmdb(self, lmdb_path: Path) -> None:
+        """Reclaim pages freed by older index layouts.
+
+        LMDB never shrinks its file: an index upgraded from the chunk-row layout
+        keeps tens of megabytes of freed pages. Copying the (tiny) live key set
+        into a fresh environment gets that space back.
+        """
+        data_file = lmdb_path / "data.mdb"
+        try:
+            size = data_file.stat().st_size
+        except OSError:
+            return
+        live = 0
+        for mapping, value_bytes in ((self.file_hashes, 64), (self.file_stats, 16)):
+            for key in mapping:
+                live += len(key) + value_bytes
+        live += 256  # meta rows
+        if size < 1024 * 1024 or size < live * 6:
+            return
+
+        compact_dir = lmdb_path.with_name(f"{lmdb_path.name}.compact")
+        import shutil
+
+        shutil.rmtree(compact_dir, ignore_errors=True)
+        compact_dir.mkdir(parents=True)
+        try:
+            env = lmdb.open(str(lmdb_path), max_dbs=10, readonly=True, lock=False)
+            try:
+                with env.begin() as txn:
+                    fh_db = env.open_db(b"file_hashes", txn=txn)
+                    fs_db = env.open_db(b"file_stats", txn=txn)
+                    meta_db = env.open_db(b"index_meta", txn=txn)
+                    payload = {
+                        "file_hashes": dict(txn.cursor(db=fh_db)),
+                        "file_stats": dict(txn.cursor(db=fs_db)),
+                        "index_meta": dict(txn.cursor(db=meta_db)),
+                    }
+            finally:
+                env.close()
+
+            target = lmdb.open(str(compact_dir), map_size=64 * 1024 * 1024, max_dbs=10)
+            try:
+                with target.begin(write=True) as txn:
+                    for name, rows in payload.items():
+                        db = target.open_db(name.encode(), txn=txn)
+                        for key, value in rows.items():
+                            txn.put(key, value, db=db)
+            finally:
+                target.close()
+
+            shutil.rmtree(lmdb_path, ignore_errors=True)
+            compact_dir.rename(lmdb_path)
+            logger.info("Compacted index state to %d KB", (lmdb_path / "data.mdb").stat().st_size // 1024)
+        except Exception:  # pragma: no cover - compaction is best effort
+            logger.debug("Index state compaction failed", exc_info=True)
+            shutil.rmtree(compact_dir, ignore_errors=True)
 
     def _load_state(self) -> bool:
         """Load persisted index state. Returns True if successful."""
@@ -1585,6 +1684,17 @@ class CodebaseIndexer:
                 return False
 
             self._vector_store = loaded_store
+            if loaded_store.format_outdated:
+                # Float32 rows (or another bit width) are re-encoded once.
+                loaded_store.recode()
+                self._needs_full_save = True
+            if self.chunk_log.codec_outdated(self.index_dir / "chunks.log"):
+                # Log written uncompressed or with another codec: recode once.
+                self._needs_full_save = True
+            if self._has_legacy_artifacts():
+                # Files left behind by older layouts are deleted on the next save.
+                self._needs_full_save = True
+
             bm25 = BM25Index(index_dir=self.index_dir / "bm25")
             if bm25.load(self.index_dir / "bm25"):
                 self._bm25_index = bm25

@@ -135,6 +135,45 @@ anyway). The wins were:
 The first run after upgrading rewrites the legacy LMDB chunk rows into the log and drops
 the redundant databases, so nothing has to be re-indexed by hand.
 
+### Smaller index: quantized embeddings
+
+Embeddings were stored as float32 (4 bytes per dimension), which made `vectors.bin`
+the second largest part of an index. They are now quantized like the LF2/1M models
+themselves are:
+
+- **Each row is normalized, scaled by its own max component, and stored as 8/4/2-bit
+  codes** with one float32 scale per row (`VORTEXA_VECTOR_BITS`). Per-row scaling matters:
+  components of a normalized 256-d embedding are ~0.06, so a fixed [-1, 1] range with
+  4 bits would collapse to one or two levels.
+- **8 bits is the default**: 4x smaller with 99.3% of the exact top-10 (measured over 200
+  queries on a 9,578-chunk index). 4 bits is 7.7x smaller at 94.6%, 2 bits is 15x smaller
+  at 76-82% — the hybrid pipeline hides most of that (top-5 agreement with 8-bit: 47/50
+  at 4 bits, 31/50 at 2 bits), but it is a real trade.
+- Quantized rows load **already normalized**, so queries skip the per-query
+  normalization of the whole matrix.
+- **The chunk log is compressed with zstd by default** (lossless, 4.5x smaller). Frames
+  are concatenated so appends stay O(delta), and reading streams the decompressor into
+  the msgpack parser. `VORTEXA_COMPRESS_CHUNKS=none|lz4|zstd` overrides it; an index is
+  re-encoded once when the codec changes.
+
+Index size for a 9,578-chunk / 1,116-file tree:
+
+| configuration | vectors | chunk log | total | load |
+|---|---|---|---|---|
+| before (float32, plain log) | 9.82 MB | 17.1 MB | **32.4 MB** | 63 ms |
+| 8-bit vectors only | 2.49 MB | 17.1 MB | **25.0 MB** | 69 ms |
+| **default now (8-bit + `zstd` log)** | 2.49 MB | 3.8 MB | **11.7 MB** | 99 ms |
+| 8-bit + `lz4` log | 2.49 MB | 6.2 MB | **14.1 MB** | 82 ms |
+| 4-bit + `zstd` log | 1.26 MB | 3.8 MB | **10.4 MB** | 99 ms |
+| 2-bit + `zstd` log | 0.65 MB | 3.8 MB | **9.8 MB** | 99 ms |
+
+- **Existing indexes migrate in one run** (measured: 32.3 MB -> 11.9 MB in 0.58 s, then
+  no-op runs stay no-ops).
+- **LMDB files are compacted.** LMDB never shrinks its file, so an index upgraded from
+  earlier layouts kept tens of megabytes of freed pages (66 MB in one test); the live
+  keys are copied into a fresh environment when the file is more than 6x the live data:
+  **66.0 MB → 0.27 MB**.
+
 ## [0.3.8] - Unreleased
 
 ### Added

@@ -151,3 +151,51 @@ def test_legacy_index_migrates_to_the_log(tmp_path: Path) -> None:
     reloaded = CodebaseIndexer(root=root, model=FakeEmbedder(), index_dir=index_dir)
     assert reloaded.load() is True
     assert reloaded.search("alpha value", top_k=3)
+
+
+def test_log_is_zstd_compressed_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("VORTEXA_COMPRESS_CHUNKS", raising=False)
+    log = ChunkLog(tmp_path)
+    chunks = [_chunk("a.py", f"line {i}") for i in range(40)]
+    log.rewrite([f"c{i}" for i in range(40)], chunks)
+    raw = (tmp_path / "chunks.log").read_bytes()
+    assert raw[:4] == b"VTCL" and raw[4] == 2  # zstd
+    assert len(raw) < sum(len(c.content) for c in chunks)
+
+
+def test_compression_can_be_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("VORTEXA_COMPRESS_CHUNKS", "none")
+    log = ChunkLog(tmp_path)
+    log.rewrite(["c0"], [_chunk("a.py", "hello")])
+    raw = (tmp_path / "chunks.log").read_bytes()
+    assert raw[:5] == b"VTCL\x00"
+    assert ChunkLog(tmp_path).read() is not None
+
+
+def test_append_keeps_the_files_codec(tmp_path, monkeypatch):
+    monkeypatch.setenv("VORTEXA_COMPRESS_CHUNKS", "zstd")
+    log = ChunkLog(tmp_path)
+    log.rewrite(["c0"], [_chunk("a.py", "first")])
+    # Switching the setting must not corrupt an existing log: appends follow the
+    # file, and codec_outdated() lets the indexer rewrite it in one go.
+    monkeypatch.setenv("VORTEXA_COMPRESS_CHUNKS", "none")
+    log.append(["c1"], [], ["c0", "c1"], [_chunk("a.py", "first"), _chunk("a.py", "second")])
+    rows = ChunkLog(tmp_path).read()
+    assert rows is not None and len(rows) == 2
+    assert ChunkLog(tmp_path).codec_outdated() is True
+
+
+def test_legacy_uncompressed_log_still_reads(tmp_path):
+    import msgpack
+
+    rows = [("c0", "a.py", "body", 1, 2, "python", "h0")]
+    with open(tmp_path / "chunks.log", "wb") as handle:
+        for row in rows:
+            handle.write(msgpack.packb(row, use_bin_type=True))
+    log = ChunkLog(tmp_path)
+    assert log.read() is not None
+    # Appending to a headerless file stays a valid headerless file.
+    log.append([], [], [], [])
+    log.append(["c1"], [], ["c0", "c1"], [_chunk("a.py", "x"), _chunk("a.py", "y")])
+    again = ChunkLog(tmp_path).read()
+    assert again is not None and len(again) == 2

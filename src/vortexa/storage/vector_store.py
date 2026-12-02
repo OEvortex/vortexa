@@ -3,10 +3,12 @@
 Stores embedding vectors as a NumPy matrix and persists mappings to LMDB.
 Supports incremental add/remove and cosine similarity search.
 
-Vectors live in an append-only ``vectors.bin`` (magic, dim, row count, then raw
-float32 rows). Adding chunks appends rows and rewrites an 8-byte counter; the
-whole file is only rewritten when rows are dropped, which shifts every index.
-That keeps an incremental save free of any full-matrix write.
+Vectors live in an append-only ``vectors.bin``: a header, one float32 scale per
+row, then the rows themselves quantized to 8, 4 or 2 bits (``VORTEXA_VECTOR_BITS``).
+Each row is normalized before quantization and scaled by its own max component, so
+8 bits keeps 99.3% of the exact top-10 while taking a quarter of the space.
+Adding chunks appends rows and rewrites an 8-byte counter; the whole file is only
+rewritten when rows are dropped or the bit width changes.
 """
 
 from __future__ import annotations
@@ -26,9 +28,92 @@ _LMDB_MAX_DBS = 10
 _VECTORS_FILE = "vectors.bin"
 _IDS_FILE = "vector_ids.bin"
 _LEGACY_VECTORS_FILE = "vectors.npy"
-_MAGIC = b"VTXV"
 # magic (4 bytes), dimension (uint32), persisted row count (uint64)
 _HEADER = struct.Struct("<4sIQ")
+# Magic marks both the container and the stored bit width: VTV8/VTV4/VTV2 are
+# quantized (scales + packed codes), VTXV is the original float32 layout.
+_MAGIC_FLOAT32 = b"VTXV"
+_MAGIC_BITS = {8: b"VTV8", 4: b"VTV4", 2: b"VTV2"}
+_BITS_ENV = "VORTEXA_VECTOR_BITS"
+_DEFAULT_BITS = 8
+
+
+def vector_bits() -> int:
+    """Return the configured storage width for embeddings (8, 4 or 2)."""
+    raw = os.environ.get(_BITS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_BITS
+    try:
+        bits = int(raw)
+    except ValueError:
+        return _DEFAULT_BITS
+    return bits if bits in _MAGIC_BITS else _DEFAULT_BITS
+
+
+def _quantize(vectors: np.ndarray, bits: int) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize, scale per row and pack ``vectors`` into ``bits``-bit codes."""
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    normalized = vectors / np.maximum(norms, 1e-10)
+    levels = (1 << bits) - 1
+    scale = np.maximum(np.abs(normalized).max(axis=1, keepdims=True), 1e-8)
+    codes = np.rint(normalized / scale * (levels / 2.0) + levels / 2.0)
+    codes = np.clip(codes, 0, levels).astype(np.uint8)
+    if bits == 8:
+        packed = np.ascontiguousarray(codes)
+    else:
+        per_byte = 8 // bits
+        pad = (-codes.shape[1]) % per_byte
+        if pad:
+            codes = np.pad(codes, ((0, 0), (0, pad)))
+        packed = codes[:, 0::per_byte] << (bits * (per_byte - 1))
+        for index in range(1, per_byte):
+            packed |= codes[:, index::per_byte] << (bits * (per_byte - 1 - index))
+        packed = np.ascontiguousarray(packed)
+    return packed, scale.astype(np.float32)
+
+
+def _dequantize(packed: np.ndarray, bits: int, dim: int) -> np.ndarray:
+    """Unpack codes to float32 (still scaled per row; caller renormalizes)."""
+    if bits == 8:
+        codes = packed.astype(np.float32)
+    else:
+        per_byte = 8 // bits
+        mask = (1 << bits) - 1
+        codes = np.empty((packed.shape[0], packed.shape[1] * per_byte), dtype=np.float32)
+        for index in range(per_byte):
+            shift = bits * (per_byte - 1 - index)
+            codes[:, index::per_byte] = (packed >> shift) & mask
+    return codes
+
+
+def _record_size(dim: int, bits: int) -> int:
+    """Bytes per stored row: a float32 scale followed by packed codes."""
+    return 4 + (dim * bits + 7) // 8
+
+
+def _pack_rows(vectors: np.ndarray, bits: int) -> bytes:
+    """Encode every row as ``[scale float32][codes]``."""
+    packed, scale = _quantize(vectors, bits)
+    records = np.empty((packed.shape[0], _record_size(vectors.shape[1], bits)), dtype=np.uint8)
+    records[:, :4] = scale.view(np.uint8).reshape(-1, 4)
+    records[:, 4:] = packed
+    return records.tobytes()
+
+
+def _codes_to_vectors(
+    codes: np.ndarray, scale: np.ndarray, bits: int, dim: int
+) -> np.ndarray:
+    """Turn unpacked codes and per-row scales back into normalized float32 rows.
+
+    Written as three passes over the matrix (centre, norm, rescale) with the
+    per-row scale folded into the final multiply: scaling a row does not change
+    its norm, so one division replaces two.
+    """
+    levels = (1 << bits) - 1
+    centred = codes[:, :dim] - levels / 2.0
+    norms = np.linalg.norm(centred, axis=1, keepdims=True)
+    factor = scale / np.maximum(norms, 1e-10)
+    return np.ascontiguousarray(centred * factor, dtype=np.float32)
 
 
 class VectorStore:
@@ -38,7 +123,7 @@ class VectorStore:
     uses normalized dot product for cosine similarity.
     """
 
-    def __init__(self, dim: int = 256) -> None:
+    def __init__(self, dim: int = 256, bits: int | None = None) -> None:
         self.dim = dim
         self._vectors: npt.NDArray[np.float32] = np.empty((0, dim), dtype=np.float32)
         self._id_to_idx: dict[str, int] = {}
@@ -48,6 +133,12 @@ class VectorStore:
         self._rows_on_disk: int | None = 0
         self._ids_on_disk: int | None = None
         self._drop_legacy_map = False
+        # Embedding storage width (8/4/2 bits) and whether the in-memory rows
+        # are already unit-normalized (true after quantization).
+        self._bits = bits if bits in _MAGIC_BITS else vector_bits()
+        # An explicit width (constructor or loaded file) outranks the env var.
+        self._explicit_bits = bits in _MAGIC_BITS
+        self._is_normalized = False
         # Rows whose chunk was removed: kept as holes so no row ever shifts.
         self._tombstones = 0
 
@@ -60,7 +151,11 @@ class VectorStore:
         if len(vectors) == 0:
             return
         n_existing = len(self._vectors)
-        self._vectors = np.vstack([self._vectors, vectors]) if n_existing > 0 else vectors.copy()
+        rows = np.asarray(vectors, dtype=np.float32)
+        if self._is_normalized:
+            norms = np.linalg.norm(rows, axis=1, keepdims=True)
+            rows = rows / np.maximum(norms, 1e-10)
+        self._vectors = np.vstack([self._vectors, rows]) if n_existing > 0 else rows.copy()
         for i, cid in enumerate(ids):
             idx = n_existing + i
             self._id_to_idx[cid] = idx
@@ -116,6 +211,9 @@ class VectorStore:
     def rebuild(self, vectors: npt.NDArray[np.float32], ids: list[str]) -> None:
         self._rows_on_disk = None
         self._tombstones = 0
+        if self._is_normalized and len(vectors):
+            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+            vectors = vectors / np.maximum(norms, 1e-10)
         self._vectors = vectors.copy() if len(vectors) > 0 else np.empty((0, self.dim), dtype=np.float32)
         self._id_to_idx = dict(zip(ids, range(len(ids)), strict=False))
         self._id_list = list(ids)
@@ -152,7 +250,12 @@ class VectorStore:
         if selector is not None:
             selected_vectors = self._vectors[selector]
             q_norm = query_vector / (np.linalg.norm(query_vector) + 1e-10)
-            v_norms = selected_vectors / (np.linalg.norm(selected_vectors, axis=1, keepdims=True) + 1e-10)
+            v_norms = (
+                selected_vectors
+                if self._is_normalized
+                else selected_vectors
+                / (np.linalg.norm(selected_vectors, axis=1, keepdims=True) + 1e-10)
+            )
             similarities = v_norms @ q_norm
             distances = 1.0 - similarities
 
@@ -165,7 +268,12 @@ class VectorStore:
             return [(int(selector[i]), float(distances[i])) for i in sorted_idx]
         else:
             q_norm = query_vector / (np.linalg.norm(query_vector) + 1e-10)
-            v_norms = self._vectors / (np.linalg.norm(self._vectors, axis=1, keepdims=True) + 1e-10)
+            v_norms = (
+                self._vectors
+                if self._is_normalized
+                else self._vectors
+                / (np.linalg.norm(self._vectors, axis=1, keepdims=True) + 1e-10)
+            )
             similarities = v_norms @ q_norm
             distances = 1.0 - similarities
 
@@ -242,12 +350,18 @@ class VectorStore:
         path = directory / _VECTORS_FILE
         rows = len(self._vectors)
         on_disk = self._rows_on_disk
+        bits = self._bits
+        if full and not self._explicit_bits:
+            # A full rewrite may pick up a newly configured width.
+            bits = self._bits = vector_bits()
+        record = _record_size(self.dim, bits)
 
         if full or on_disk is None or not path.exists():
             tmp = directory / f"{_VECTORS_FILE}.tmp"
             with open(tmp, "wb") as handle:
-                handle.write(_HEADER.pack(_MAGIC, self.dim, rows))
-                handle.write(np.ascontiguousarray(self._vectors, dtype=np.float32).tobytes())
+                handle.write(_HEADER.pack(_MAGIC_BITS[bits], self.dim, rows))
+                if rows:
+                    handle.write(_pack_rows(self._vectors, bits))
             os.replace(tmp, path)
             (directory / _LEGACY_VECTORS_FILE).unlink(missing_ok=True)
             self._rows_on_disk = rows
@@ -256,13 +370,12 @@ class VectorStore:
         if on_disk == rows:
             return
 
-        row_bytes = 4 * self.dim
         with open(path, "r+b") as handle:
             if rows > on_disk:
-                handle.seek(_HEADER.size + on_disk * row_bytes)
-                handle.write(np.ascontiguousarray(self._vectors[on_disk:]).tobytes())
+                handle.seek(_HEADER.size + on_disk * record)
+                handle.write(_pack_rows(self._vectors[on_disk:], bits))
             else:
-                handle.truncate(_HEADER.size + rows * row_bytes)
+                handle.truncate(_HEADER.size + rows * record)
             # The row counter goes last so a crash leaves a shorter, valid file.
             handle.seek(_HEADER.size - 8)
             handle.write(struct.pack("<Q", rows))
@@ -312,23 +425,60 @@ class VectorStore:
         else:
             return cls._read_lmdb(env, bin_path, legacy_path)
 
+    @property
+    def format_outdated(self) -> bool:
+        """True when the file is float32, or a different width than configured."""
+        return not self._is_normalized or self._bits != vector_bits()
+
+    def recode(self) -> None:
+        """Let the next full save re-encode rows at the configured bit width."""
+        self._explicit_bits = False
+        self._is_normalized = False
+
     @staticmethod
-    def _read_vectors(bin_path: Path, legacy_path: Path) -> npt.NDArray[np.float32] | None:
-        """Read the vector matrix from the append-only file or the legacy .npy."""
+    def _read_vectors(
+        bin_path: Path, legacy_path: Path
+    ) -> tuple[npt.NDArray[np.float32] | None, int | None]:
+        """Read the matrix; returns ``(vectors, stored_bits)``.
+
+        ``stored_bits`` is None for float32 files, which are returned exactly as
+        written, and the bit width for quantized files, which come back already
+        dequantized and normalized.
+        """
         if bin_path.exists():
             with open(bin_path, "rb") as handle:
                 header = handle.read(_HEADER.size)
                 if len(header) != _HEADER.size:
-                    return None
+                    return None, None
                 magic, dim, _rows = _HEADER.unpack(header)
-                if magic != _MAGIC or dim <= 0:
-                    return None
+                if dim <= 0:
+                    return None, None
+                if magic == _MAGIC_FLOAT32:
+                    raw = handle.read()
+                    available = len(raw) // (4 * dim)
+                    return (
+                        np.frombuffer(raw[: available * dim * 4], dtype=np.float32).reshape(
+                            available, dim
+                        ),
+                        None,
+                    )
+                bits = next((b for b, mark in _MAGIC_BITS.items() if mark == magic), None)
+                if bits is None:
+                    return None, None
                 raw = handle.read()
-            available = len(raw) // (4 * dim)
-            return np.frombuffer(raw[: available * dim * 4], dtype=np.float32).reshape(available, dim)
+                record = _record_size(dim, bits)
+                available = len(raw) // record
+                if available == 0:
+                    return np.empty((0, dim), dtype=np.float32), bits
+                records = np.frombuffer(raw[: available * record], dtype=np.uint8).reshape(
+                    available, record
+                )
+                scale = records[:, :4].copy().view(np.float32)
+                codes = _dequantize(records[:, 4:], bits, dim)
+                return _codes_to_vectors(codes, scale, bits, dim), bits
         if legacy_path.exists():
-            return np.load(legacy_path)
-        return None
+            return np.load(legacy_path), None
+        return None, None
 
     @classmethod
     def _read_lmdb(
@@ -344,7 +494,7 @@ class VectorStore:
             dim_bytes = txn.get(b"dim", db=meta_db)
             dim = int(bytes(dim_bytes).decode()) if dim_bytes else 256
 
-        vectors = cls._read_vectors(bin_path, legacy_path)
+        vectors, stored_bits = cls._read_vectors(bin_path, legacy_path)
         if vectors is None:
             return None
 
@@ -352,6 +502,12 @@ class VectorStore:
         # Keep the read-only view: nothing mutates the matrix in place, and
         # copying 10 MB on every load is pure overhead.
         store._vectors = vectors
+        if stored_bits is not None:
+            # Quantized rows are already normalized, so queries can skip the
+            # per-query normalization of the whole matrix.
+            store._bits = stored_bits
+            store._explicit_bits = True
+            store._is_normalized = True
         # Rows are already durable in the file they came from.
         store._rows_on_disk = len(store._vectors)
         if not bin_path.exists():
