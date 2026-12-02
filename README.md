@@ -726,7 +726,6 @@ graph TD
 | `lmdb` | Yes | Chunk metadata, file hashes and vector id map (memory-mapped B+tree) |
 | `msgpack` | Yes | Compact chunk-row encoding: 4x faster to load than JSON |
 | `tantivy` | Yes | Lexical (BM25) index: persistent, memory-mapped, incrementally updated |
-| `bm25s` | Fallback | Pure-Python BM25 used when `tantivy` cannot be installed |
 | `pathspec` | Yes | `.gitignore` pattern matching in file walker |
 | `model2vec` | Optional | Alternative static embeddings |
 | `huggingface-hub` | Yes (default model) | Loading LF2 defaults (`VTXAI/vtx-embed-7M-lf2`, `VTXAI/vtx-embed-1M-lf2`) |
@@ -756,6 +755,45 @@ Identifier tokenization (camelCase, PascalCase, acronym and snake_case splitting
 happens inside Rust through a regex tokenizer, and file paths are indexed in a
 separate field boosted 2x.
 
+### Cold rebuild
+
+A rebuild from scratch (empty index directory, fresh process) spends most of its
+time in the embedding model, not in vortexa:
+
+| repository | files | chunks | rebuild | index | load |
+|---|---|---|---|---|---|
+| this repo | 37 | 255 | **0.9 s** | 0.4 MB | 6 ms |
+| Webscout | 256 | 1,561 | **2.4 s** | 1.8 MB | 20 ms |
+| Jarvis-v3 | 1,220 | 7,044 | **10.0 s** | 9.0 MB | 85 ms |
+
+For Jarvis-v3 that is scan 0.5 s, chunking 4.4 s, embedding 1.6 s, keyword index
+1.0 s, save 0.2 s. Two things make embedding cheap: the loop runs with BLAS
+pinned to one thread (OpenBLAS's spinning workers otherwise starve the
+tokenizer's pool, 11.0 s versus 3.6 s for 7k chunks), and with
+`pip install "vortexa[fast]"` tokenization itself is 7x faster (0.43 s instead of
+3.06 s) with bit-identical token ids and embeddings. Chunking — tree-sitter AST
+parsing — is now the largest phase and is single-process CPU work.
+
+### Incremental runs do not scale with repository size
+
+A run that finds no changes costs one ``stat`` per file and nothing else: the
+directory walk is cached (validated by directory and ignore-file timestamps),
+the file hashes are trusted when size and mtime are unchanged, and the index is
+never loaded — the staleness check compares stamps in LMDB and answers from the
+metadata row.
+
+| repository | files | chunks | no-op run | before |
+|---|---|---|---|---|
+| this repo | 40 | 249 | **4 ms** | 14 ms |
+| Webscout | 256 | 1,561 | **7 ms** | 49 ms |
+| Jarvis-v3 | 1,232 | 7,044 | **42 ms** | 410 ms |
+
+The remaining cost is the mandatory ``stat`` per file (~11 µs on this
+filesystem, 1-2 µs on a local SSD), which is the floor for anything that has to
+notice an edit. A first-time build is necessarily proportional to the code it
+embeds; use ``vortexa watch`` to keep the index warm so edits are picked up as
+they happen.
+
 ### Index size
 
 The index is small by default, and nothing about it is lossy:
@@ -776,13 +814,6 @@ export VORTEXA_COMPRESS_CHUNKS=none   # none | lz4 | zstd (default)
 
 4-bit vectors take it to 10.4 MB and 2-bit to 9.8 MB at a measurable cost in recall;
 `lz4` trades ~1.4 MB of size for ~15 ms of start-up time.
-
-`bm25s` remains available as a pure-Python fallback:
-
-```bash
-export VORTEXA_LEXICAL_BACKEND=bm25s   # auto (default) | tantivy | bm25s
-vortexa index                         # persisted indexes self-migrate on the next run
-```
 
 ---
 

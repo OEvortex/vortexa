@@ -38,6 +38,23 @@ _BITS_ENV = "VORTEXA_VECTOR_BITS"
 _DEFAULT_BITS = 8
 
 
+def stored_bits(directory: Path) -> int | None:
+    """Bit width of the matrix on disk, or None when there is no file.
+
+    Reads four bytes, so a caller can decide whether a full load (and a
+    re-encode) is needed without touching the matrix itself.
+    """
+    try:
+        with open(Path(directory) / _VECTORS_FILE, "rb") as handle:
+            magic = handle.read(4)
+    except OSError:
+        return None
+    for bits, mark in _MAGIC_BITS.items():
+        if magic == mark:
+            return bits
+    return 0  # float32 or another legacy layout: needs a rewrite
+
+
 def vector_bits() -> int:
     """Return the configured storage width for embeddings (8, 4 or 2)."""
     raw = os.environ.get(_BITS_ENV, "").strip()

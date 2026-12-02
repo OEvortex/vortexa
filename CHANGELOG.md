@@ -11,11 +11,9 @@
   splitting) now runs inside Rust via a regex tokenizer, so indexing a chunk costs
   no Python work. `enrich_for_bm25` is no longer applied; file paths are indexed in a
   dedicated field boosted 2x instead.
-- `bm25s` is kept as an automatic fallback when `tantivy` is unavailable. Select the
-  backend explicitly with `VORTEXA_LEXICAL_BACKEND=auto|tantivy|bm25s`.
-- `BM25Index.sync()` replaces the unconditional rebuild: it diffs the chunk-id set and
-  applies only additions and deletions (full rebuild only for `--force`, a schema
-  change, or the `bm25s` fallback).
+- Tantivy is the only lexical backend.
+  Set `VORTEXA_LEXICAL_BACKEND=tantivy` to be explicit.
+  `BM25Index.sync()` applies only additions and deletions (full rebuild only for `--force` or a schema change).
 - **Incremental persistence.** `_save_state()` now writes only the rows that changed:
   chunk rows, chunk-memo rows, file hashes and vector ids for added/removed chunks and
   touched files, instead of deleting and re-serializing the whole index on every run.
@@ -48,7 +46,7 @@
 
 ### Performance (46,041 chunks / 74 MB of Python, measured on one laptop)
 
-| | tantivy | bm25s (previous) |
+| | tantivy |
 |---|---|---|
 | cold keyword index build | 6.1 s | 22.1 s |
 | 1-file incremental re-index | 70 ms | 21.5 s |

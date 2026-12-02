@@ -1,16 +1,16 @@
-"""Code-aware chunking using tree-sitter with line-based fallback.
+"""Code-aware chunking using tree-sitter, with line-based chunking for non-AST files.
 
 Splits source code into chunks respecting AST boundaries (functions, classes, etc.)
-when tree-sitter supports the language, otherwise falls back to line-based splitting.
+when tree-sitter supports the language; otherwise uses line-based splitting.
 
-Supports configurable chunk_size, min_chunk_size, and chunk_overlap
-(inspired by cocoindex's RecursiveSplitter).
+Supports configurable chunk_size, min_chunk_size, and chunk_overlap.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -165,20 +165,25 @@ def chunk_source(
 
     chunk_boundaries = None
 
+    as_bytes = source.encode("utf-8")
+    is_ascii = len(as_bytes) == len(source)
+
     if language is not None and is_supported_language(language):
         parser = _get_parser(language)
         if parser is not None:
             try:
-                as_bytes = source.encode("utf-8")
                 root = parser.parse(as_bytes).root_node
-                chunk_boundaries = _merge_node(root, config.chunk_size, config.chunk_overlap)
-                # Convert byte offsets to char offsets
-                char_boundaries = []
-                for boundary in chunk_boundaries:
-                    start_char = len(as_bytes[: boundary.start].decode("utf-8"))
-                    end_char = len(as_bytes[: boundary.end].decode("utf-8"))
-                    char_boundaries.append(ChunkBoundary(start=start_char, end=end_char))
-                chunk_boundaries = char_boundaries
+                raw_boundaries = _merge_node(root, config.chunk_size, config.chunk_overlap)
+                # ASCII is identity; non-ASCII falls back to per-boundary decode.
+                if is_ascii:
+                    chunk_boundaries = raw_boundaries
+                else:
+                    char_boundaries = []
+                    for boundary in raw_boundaries:
+                        start_char = len(as_bytes[: boundary.start].decode("utf-8"))
+                        end_char = len(as_bytes[: boundary.end].decode("utf-8"))
+                        char_boundaries.append(ChunkBoundary(start=start_char, end=end_char))
+                    chunk_boundaries = char_boundaries
             except Exception:
                 logger.debug("Tree-sitter chunking failed for %s, falling back", file_path)
                 chunk_boundaries = None
@@ -193,17 +198,21 @@ def chunk_source(
         if not text.strip():
             continue
 
-        start_line = source[: boundary.start].count("\n") + 1
-        end_line = source[:end_index].count("\n") + 1
+        # Line numbers: count newlines before position. str.count with range
+        # is C-speed and avoids the slice allocation of the old code.
+        start_line = source.count("\n", 0, boundary.start) + 1
+        end_line = source.count("\n", 0, end_index) + 1
 
         # Content-only hash: unchanged code can reuse its vector even when
         # line numbers move or the chunk is copied to another file.
         chunk_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
-        # Compute byte offsets for lineage
-        as_bytes = source.encode("utf-8")
-        byte_start = len(source[: boundary.start].encode("utf-8"))
-        byte_end = len(source[:end_index].encode("utf-8"))
+        if is_ascii:
+            byte_start = boundary.start
+            byte_end = end_index
+        else:
+            byte_start = len(source[: boundary.start].encode("utf-8"))
+            byte_end = len(source[:end_index].encode("utf-8"))
 
         chunks.append(
             Chunk(

@@ -203,6 +203,21 @@ def _can_reinclude_default_dirs(specs: Sequence[IgnoreSpec]) -> bool:
     return False
 
 
+@dataclass
+class WalkStats:
+    """What the walk touched, so a later run can tell whether it changed.
+
+    Every visited directory is recorded with its modification time: adding,
+    removing or renaming an entry updates it, which is exactly the set of events
+    that can change the result of a walk. Together with the ignore files that
+    were read, this is enough to reuse a cached file list instead of walking
+    the tree again.
+    """
+
+    dirs: list[tuple[str, int]] = field(default_factory=list)
+    ignore_files: list[tuple[str, int, int]] = field(default_factory=list)
+
+
 def walk_files(root: Path, extensions: Sequence[str]) -> Iterator[Path]:
     """Yield files under root matching extensions, skipping ignored paths.
 
@@ -220,7 +235,11 @@ def walk_files(root: Path, extensions: Sequence[str]) -> Iterator[Path]:
         yield Path(path_str)
 
 
-def walk_entries(root: Path, extensions: Sequence[str]) -> Iterator[tuple[str, str]]:
+def walk_entries(
+    root: Path,
+    extensions: Sequence[str],
+    stats: WalkStats | None = None,
+) -> Iterator[tuple[str, str]]:
     """Yield ``(path relative to root, absolute path)`` for every matching file.
 
     Both values are POSIX strings: callers that only need to report or open the
@@ -229,6 +248,8 @@ def walk_entries(root: Path, extensions: Sequence[str]) -> Iterator[tuple[str, s
 
     :param root: Root directory to walk.
     :param extensions: List of file extensions to match.
+    :param stats: Optional recorder for the directories and ignore files the
+        walk read, used to validate a cached scan later.
     :yield: ``(relative path, absolute path)`` for each file.
     """
     root = root.resolve()
@@ -257,7 +278,8 @@ def walk_entries(root: Path, extensions: Sequence[str]) -> Iterator[tuple[str, s
         )
     specs.extend(user_specs)
 
-    yield from _walk(root_str, "", specs, extensions_set, skip_default_dirs)
+    recorder = stats if stats is not None else WalkStats()
+    yield from _walk(root_str, "", specs, extensions_set, skip_default_dirs, recorder)
 
 
 def _is_ignored(path_str: str, is_dir: bool, specs: Sequence[IgnoreSpec]) -> bool:
@@ -326,6 +348,7 @@ def _walk(
     inherited_specs: list[IgnoreSpec],
     extensions: frozenset[str],
     skip_default_dirs: bool,
+    stats: WalkStats,
 ) -> Iterator[tuple[str, str]]:
     """Recursive function for walking files under a directory.
 
@@ -333,10 +356,20 @@ def _walk(
     """
     try:
         entries = sorted(os.scandir(directory_str), key=lambda entry: entry.name)
+        stamp = os.stat(directory_str).st_mtime_ns
     except (OSError, ValueError):
         return
+    stats.dirs.append((directory_str, stamp))
 
     spec = _load_ignore_from_entries(entries)
+    if spec is not None:
+        for ignore_name in _IGNORE_FILES:
+            ignore_path = f"{directory_str}/{ignore_name}"
+            try:
+                info = os.stat(ignore_path)
+            except OSError:
+                continue
+            stats.ignore_files.append((ignore_path, info.st_size, info.st_mtime_ns))
     if spec is not None:
         inherited_specs = [
             *inherited_specs,
@@ -367,7 +400,7 @@ def _walk(
         relative = f"{relative_prefix}/{name}" if relative_prefix else name
         if is_dir:
             yield from _walk(
-                entry.path, relative, inherited_specs, extensions, skip_default_dirs
+                entry.path, relative, inherited_specs, extensions, skip_default_dirs, stats
             )
             continue
 

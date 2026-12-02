@@ -1,7 +1,7 @@
 """Tantivy-backed lexical (BM25) index for code chunk search.
 
 Tantivy is a Rust search engine (the Lucene equivalent) with MIT-licensed
-Python wheels. Unlike ``bm25s``, its index is persistent, memory-mapped, and
+Python wheels. The index is persistent, memory-mapped, and
 supports incremental updates: adding a document or deleting one by term costs
 milliseconds, because BM25 statistics are computed per segment at query time
 rather than baked into a dense score matrix at index time.
@@ -46,14 +46,14 @@ _IDS_FILE = "tantivy.ids.json"
 _TOKEN_PATTERN = r"[A-Z]+[a-z0-9]*|[a-z0-9]+"
 _MAX_TOKEN_LEN = 64
 # File-path terms are worth more than body terms for code search, matching the
-# path up-weighting the bm25s backend did by appending the path to every chunk.
+# path up-weighting by repeating the path in the indexed document.
 _FIELD_BOOSTS = {"path": 2.0}
 _FIELDS = ["body", "path"]
 _WRITER_HEAP = 256 * 1024 * 1024
 
 # tantivy's query parser groups the tokens of one query word into a phrase
 # query, which misses chunks where the parts are not adjacent, and phrase-first
-# behaviour is worse for recall than the OR-of-terms the bm25s backend used.
+# behaviour is worse for recall than the OR-of-terms query.
 # Explicit Lucene syntax still goes through the parser.
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _LUCENE_SYNTAX = re.compile(r'["*?()~^]|\b(AND|OR|NOT)\b|(^|\s)[\w.]+:')
@@ -76,7 +76,7 @@ def _require_tantivy():
     except Exception as exc:  # pragma: no cover - depends on the environment
         raise RuntimeError(
             "tantivy is not installed; run `pip install tantivy` "
-            "or set VORTEXA_LEXICAL_BACKEND=bm25s"
+            "and ensure the tantivy package is installed"
         ) from exc
     return tantivy, Filter, TextAnalyzerBuilder, Tokenizer
 
@@ -194,14 +194,7 @@ class TantivyIndex:
         except (OSError, ValueError):
             return []
 
-    def _drop_legacy_bm25s(self, index_dir: Path) -> None:
-        """Remove a leftover bm25s index so both backends never share disk."""
-        legacy = index_dir / "bm25_data"
-        if legacy.exists():
-            shutil.rmtree(legacy)
-            logger.info("Removed legacy bm25s index at %s", legacy)
-
-    # ------------------------------------------------------------------- build
+    # ------------------------------------------------------------------ build
     def build(
         self,
         chunks: list[Chunk],
@@ -222,7 +215,6 @@ class TantivyIndex:
         index_dir = Path(index_dir)
         total = len(chunks)
 
-        self._drop_legacy_bm25s(index_dir)
         if total == 0:
             self._index = None
             self._searcher = None
@@ -331,7 +323,6 @@ class TantivyIndex:
 
         self._index = index
         self._index_dir = index_dir
-        self._drop_legacy_bm25s(index_dir)
 
         position_of = {cid: index_ for index_, cid in enumerate(chunk_ids)}
         added = [
@@ -422,7 +413,7 @@ class TantivyIndex:
         Queries carrying explicit Lucene syntax (quotes, ``field:value``,
         boolean operators, wildcards) are handed to tantivy's parser so those
         features keep working; everything else becomes an OR over the same
-        identifier-aware tokens the bm25s backend used.
+        identifier-aware query tokens.
         """
         index = self._index
         if index is None:
@@ -445,7 +436,7 @@ class TantivyIndex:
         return self._term_query(query)
 
     def _term_query(self, query: str):
-        """Fallback query: OR over identifier-aware query terms.
+        """OR query over identifier-aware query terms.
 
         Used when the Lucene-style parser yields nothing usable, so that
         ``parse_jwt_token`` still matches chunks about parsing JWT tokens.
@@ -502,14 +493,7 @@ class TantivyIndex:
             logger.debug("tantivy search failed for %r", query, exc_info=True)
             return []
 
-        if not hits:
-            fallback = self._term_query(query)
-            if fallback is not None:
-                try:
-                    hits = self._searcher.search(fallback, limit).hits
-                except Exception:
-                    logger.debug("tantivy fallback search failed", exc_info=True)
-                    return []
+
         output: list[tuple[int, float]] = []
         seen: set[int] = set()
         for score, address in hits:

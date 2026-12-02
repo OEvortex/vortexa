@@ -135,6 +135,7 @@ class VortexEmbedLF2:
         self.sif_pc = 1.0
         self.pc_k = 1
         self._tokenizer: Tokenizer | None = None
+        self._encoder: object | None = None
         self._sif_weights: np.ndarray | None = None
         self._pc_directions: np.ndarray | None = None
         self.DEFAULT_MAX_CHARS_PER_TEXT = 50_000
@@ -318,11 +319,22 @@ class VortexEmbedLF2:
         return values.reshape(len(token_ids), -1)[:, :dim]
 
     def _tokenize_batch(self, texts: Sequence[str]) -> list[list[int]]:
-        encoded = self.tokenizer.encode_batch(list(texts))
-        return [
-            [int(token_id) for token_id in item.ids if 0 <= int(token_id) < self.vocab_size]
-            for item in encoded
-        ]
+        # The Rust tokenizer already parallelises across threads; wrapping it in
+        # a Python pool measurably slows it down (0.82x on 64 texts).
+        if self._encoder is None:
+            self._encoder = _batch_encoder(self.tokenizer)
+        encoded = self._encoder(list(texts))
+        vocab = self.vocab_size
+        ids_out: list[list[int]] = []
+        for item in encoded:
+            ids = item.ids  # already plain ints
+            # The range filter only matters for ids the checkpoint cannot embed;
+            # checking the extremes keeps the common case out of a Python loop.
+            if ids and 0 <= min(ids) and max(ids) < vocab:
+                ids_out.append(ids)
+            else:
+                ids_out.append([token_id for token_id in ids if 0 <= token_id < vocab])
+        return ids_out
 
     def fit_idf(self, corpus_token_lists: Sequence[Sequence[int]]) -> VortexEmbedLF2:
         flat = (
@@ -420,24 +432,17 @@ class VortexEmbedLF2:
         if flat.size == 0:
             return np.zeros((n, self.dim), dtype=np.float32)
 
-        unique_ids, inverse = np.unique(flat, return_inverse=True)
-        token_embeddings = self._dequantize(unique_ids)[inverse]
+        unique_ids, inverse = _unique_with_inverse(flat, self.vocab_size)
+        table = self._dequantize(unique_ids)
         lengths = np.asarray([len(ids) for ids in token_lists], dtype=np.int64)
-        boundaries = np.concatenate(([0], np.cumsum(lengths)))
 
         if self.pooling == "gate":
-            embeddings = self._pool_gate(token_embeddings, boundaries)
+            boundaries = np.concatenate(([0], np.cumsum(lengths)))
+            embeddings = self._pool_gate(table[inverse], boundaries)
         else:
-            if self.pooling == "mean":
-                token_embeddings = token_embeddings.copy()
-            elif self._sif_weights is not None:
-                token_embeddings = token_embeddings * self._sif_weights[flat, None]
-            sums = np.add.reduceat(token_embeddings, boundaries[:-1], axis=0)
-            if self.pooling == "sif" and self._sif_weights is not None:
-                weights = self._sif_weights[flat].astype(np.float32)
-                denominators = np.maximum(np.add.reduceat(weights, boundaries[:-1]), 1e-12)
-            else:
-                denominators = np.maximum(lengths.astype(np.float32), 1.0)
+            sums, denominators = self._pool_tokens(
+                table, inverse, lengths, unique_ids, flat, n
+            )
             embeddings = sums / denominators[:, None]
 
         embeddings[lengths == 0] = 0.0
@@ -451,6 +456,101 @@ class VortexEmbedLF2:
             np.divide(embeddings, np.maximum(norms, 1e-12), out=embeddings)
         return embeddings.astype(np.float32, copy=False)
 
+
+    def _pool_tokens(
+        self,
+        table: np.ndarray,
+        inverse: np.ndarray,
+        lengths: np.ndarray,
+        unique_ids: np.ndarray,
+        flat: np.ndarray,
+        count: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Sum token vectors into their sequence, as an embedding bag.
+
+        The obvious implementation — gather a row per token, then
+        ``np.add.reduceat`` — costs 64 ms per batch of 64 chunks because it
+        materialises and walks a 31 MB matrix. Counting how often each token
+        occurs per sequence and multiplying that (sequences x vocabulary) matrix
+        by the token table does the same arithmetic in a single BLAS call: 6 ms,
+        and the counts are integers, so the sums are exact.
+        """
+        vocab = max(len(unique_ids), 1)
+        if count * vocab <= _BAG_LIMIT:
+            return self._bag_pool(table, inverse, lengths, unique_ids, flat, count)
+
+        # Too many cells to hold at once: keep the bag but walk the sequences in
+        # slices. (Falling back to reduceat for the whole batch cost 7.2 s here,
+        # against 1.7 s for the bag.)
+        sums = np.empty((count, table.shape[1]), dtype=np.float32)
+        denominators = np.empty(count, dtype=np.float32)
+        bounds = np.concatenate(([0], np.cumsum(lengths)))
+        rows_per_slice = max(1, _BAG_LIMIT // vocab)
+        start = 0
+        while start < count:
+            stop = min(count, start + rows_per_slice)
+            lo, hi = int(bounds[start]), int(bounds[stop])
+            if hi == lo:
+                sums[start:stop] = 0.0
+                denominators[start:stop] = 1.0
+            else:
+                piece_sums, piece_den = self._bag_pool(
+                    table,
+                    inverse[lo:hi],
+                    lengths[start:stop],
+                    unique_ids,
+                    flat[lo:hi],
+                    stop - start,
+                )
+                sums[start:stop] = piece_sums
+                denominators[start:stop] = piece_den
+            start = stop
+        return sums, denominators
+
+    def _bag_pool(
+        self,
+        table: np.ndarray,
+        inverse: np.ndarray,
+        lengths: np.ndarray,
+        unique_ids: np.ndarray,
+        flat: np.ndarray,
+        count: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """One (sequences x vocabulary) count matrix times the token table."""
+        vocab = len(unique_ids)
+        segments = np.repeat(np.arange(count), lengths)
+        counts = np.bincount(
+            segments * vocab + inverse, minlength=count * vocab
+        ).reshape(count, vocab).astype(np.float32)
+
+        weighted = table
+        if self.pooling == "sif" and self._sif_weights is not None:
+            per_token = self._sif_weights[unique_ids].astype(np.float32)
+            weighted = table * per_token[:, None]
+            denominators = np.maximum(counts @ per_token, 1e-12)
+        else:
+            denominators = np.maximum(lengths.astype(np.float32), 1.0)
+        return counts @ weighted, denominators
+
+    def _pool_tokens_reduceat(
+        self,
+        table: np.ndarray,
+        inverse: np.ndarray,
+        lengths: np.ndarray,
+        flat: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Fallback used when the counts matrix would be too large."""
+        token_embeddings = table[inverse]
+        starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+        if self.pooling == "sif" and self._sif_weights is not None:
+            token_embeddings = token_embeddings * self._sif_weights[flat, None]
+            weights = self._sif_weights[flat].astype(np.float32)
+            denominators = np.maximum(
+                _segment_sum(weights[:, None], starts, lengths)[:, 0], 1e-12
+            )
+        else:
+            denominators = np.maximum(lengths.astype(np.float32), 1.0)
+        return np.add.reduceat(token_embeddings, starts, axis=0), denominators
 
     def encode(
         self,
@@ -475,18 +575,12 @@ On-the-fly dequantization per batch — no precomputed embedding table.
 Matryoshka representation learning support.
 """
 
-import json
 from dataclasses import dataclass
-from pathlib import Path
-from typing import List, Optional, Sequence, Union
-
-import numpy as np
-from safetensors.numpy import load_file, save_file
 
 try:
     from tokenizers import Tokenizer
 except ImportError:
-    Tokenizer = None  # ty:ignore[invalid-assignment]
+    Tokenizer = None
 
 
 @dataclass
@@ -496,13 +590,13 @@ class VortexEmbedConfigV4:
     block_size: int = 32
     num_blocks: int = 8
     model_type: str = "vortex-embed"
-    architectures: Optional[List[str]] = None
+    architectures: list[str] | None = None
     quantization: str = "lf4"
     bits: int = 4
     sif_a: float = 0.05
     sif_pc: float = 1.0
     pc_k: int = 1
-    matryoshka_dim: Optional[int] = None
+    matryoshka_dim: int | None = None
 
     def __post_init__(self):
         if self.architectures is None:
@@ -539,10 +633,10 @@ class VortexEmbedV4_5:
         packed: np.ndarray,
         scales: np.ndarray,
         zeros: np.ndarray,
-        tokenizer_data: Union[str, Path],
-        config: Union[dict, VortexEmbedConfigV4],
+        tokenizer_data: str | Path,
+        config: dict | VortexEmbedConfigV4,
         *,
-        matryoshka_dim: Optional[int] = None,
+        matryoshka_dim: int | None = None,
     ) -> None:
         self.packed = np.asarray(packed, dtype=np.uint8)
         self.scales = np.asarray(scales, dtype=np.float16)
@@ -560,9 +654,9 @@ class VortexEmbedV4_5:
         self.pc_k = int(self.config.pc_k)
         self.matryoshka_dim = matryoshka_dim or self.config.matryoshka_dim
 
-        self._tokenizer: Optional[Tokenizer] = None
-        self._sif_weights: Optional[np.ndarray] = None
-        self._pc_directions: Optional[np.ndarray] = None
+        self._tokenizer: Tokenizer | None = None
+        self._sif_weights: np.ndarray | None = None
+        self._pc_directions: np.ndarray | None = None
         self.DEFAULT_MAX_CHARS_PER_TEXT = 50_000
 
     @property
@@ -580,10 +674,10 @@ class VortexEmbedV4_5:
     @classmethod
     def from_pretrained(
         cls,
-        path_or_id: Union[str, Path],
-        matryoshka_dim: Optional[int] = None,
+        path_or_id: str | Path,
+        matryoshka_dim: int | None = None,
         **overrides,
-    ) -> "VortexEmbedV4_5":
+    ) -> VortexEmbedV4_5:
         path = Path(path_or_id)
         if not path.is_dir():
             from huggingface_hub import snapshot_download
@@ -605,7 +699,7 @@ class VortexEmbedV4_5:
             matryoshka_dim=matryoshka_dim,
         )
 
-    def save_pretrained(self, path: Union[str, Path]) -> None:
+    def save_pretrained(self, path: str | Path) -> None:
         out = Path(path)
         out.mkdir(parents=True, exist_ok=True)
         save_file(
@@ -620,7 +714,7 @@ class VortexEmbedV4_5:
         if not (out / "tokenizer.json").exists():
             (out / "tokenizer.json").write_text(Path(self.tokenizer_data).read_text())
 
-    def fit_idf(self, corpus_token_lists: Sequence[Sequence[int]]) -> "VortexEmbedV4_5":
+    def fit_idf(self, corpus_token_lists: Sequence[Sequence[int]]) -> VortexEmbedV4_5:
         flat = (np.concatenate(corpus_token_lists) if corpus_token_lists else np.empty(0, dtype=np.int64))
         total = max(int(flat.size), 1)
         counts = np.bincount(flat, minlength=self.vocab_size).astype(np.float64)
@@ -631,7 +725,7 @@ class VortexEmbedV4_5:
         self._sif_weights = weights.astype(np.float32)
         return self
 
-    def fit_pc(self, corpus_embeddings: np.ndarray, k: Optional[int] = None) -> "VortexEmbedV4_5":
+    def fit_pc(self, corpus_embeddings: np.ndarray, k: int | None = None) -> VortexEmbedV4_5:
         if k is None:
             k = self.pc_k
         if corpus_embeddings.size == 0 or k <= 0:
@@ -656,7 +750,7 @@ class VortexEmbedV4_5:
             out = out - self.sif_pc * proj
         return out
 
-    def _tokenize_batch(self, texts: Sequence[str]) -> List[List[int]]:
+    def _tokenize_batch(self, texts: Sequence[str]) -> list[list[int]]:
         encoded = self.tokenizer.encode_batch(list(texts))
         return [[tid for tid in item.ids if 0 <= int(tid) < self.vocab_size] for item in encoded]
 
@@ -665,7 +759,7 @@ class VortexEmbedV4_5:
         texts: Sequence[str],
         *,
         normalize: bool = True,
-        truncate_dim: Optional[int] = None,
+        truncate_dim: int | None = None,
     ) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
@@ -715,10 +809,10 @@ class VortexEmbedV4_5:
 
     def encode(
         self,
-        texts: Union[str, Sequence[str]],
+        texts: str | Sequence[str],
         *,
         normalize: bool = True,
-        truncate_dim: Optional[int] = None,
+        truncate_dim: int | None = None,
     ) -> np.ndarray:
         if isinstance(texts, str):
             return self.encode_batch([texts], normalize=normalize, truncate_dim=truncate_dim)[0]
@@ -763,13 +857,9 @@ Differences from VortexEmbedderV3:
 Default model: VTXAI/vtx-embed-7M-lf2.
 """
 
-import json
 import logging
 import threading
-from pathlib import Path
-from typing import List, Optional
 
-import numpy as np
 import numpy.typing as npt
 
 logger = logging.getLogger(__name__)
@@ -795,6 +885,70 @@ _HUB_PATTERNS = [
 ]
 
 
+def _batch_encoder(tokenizer: object) -> object:
+    """Pick the fastest batch-encode entry point this tokenizers build offers.
+
+    ``tokenizers`` 1.0 rewrote the normalizer (88% of a BERT encode) and exposes
+    it through ``compile().encode_batch``; on 0.23 ``encode_batch_fast`` skips
+    offset bookkeeping we never use. Both produce the same token ids as
+    ``encode_batch``. Measured on 7k chunks: 3.06 s on 0.23, 0.43 s on 1.0.
+    """
+    compile_tokenizer = getattr(tokenizer, "compile", None)
+    if callable(compile_tokenizer):
+        compiled = compile_tokenizer()
+        encoder = getattr(compiled, "encode_batch", None)
+        if callable(encoder):
+            return encoder
+    fast = getattr(tokenizer, "encode_batch_fast", None)
+    if callable(fast):
+        return fast
+    return tokenizer.encode_batch  # type: ignore[attr-defined]
+
+
+def _unique_with_inverse(flat: np.ndarray, vocab: int) -> tuple[np.ndarray, np.ndarray]:
+    """Distinct ids in ascending order, plus each element's index into them.
+
+    ``np.unique(..., return_inverse=True)`` sorts the whole token stream, which
+    costs 0.8 s for a 7k-chunk index. Token ids are small integers, so a
+    histogram over the vocabulary gives the same answer in one linear pass.
+    Falls back to ``np.unique`` when an id falls outside the vocabulary.
+    """
+    if flat.size and int(flat.max()) >= vocab:
+        return np.unique(flat, return_inverse=True)
+    counts = np.bincount(flat, minlength=vocab)
+    unique_ids = np.flatnonzero(counts)
+    lookup = np.zeros(vocab, dtype=np.int32)
+    lookup[unique_ids] = np.arange(unique_ids.size, dtype=np.int32)
+    return unique_ids, lookup[flat]
+
+
+# Above this many (sequence x vocabulary) cells the counts matrix stops paying.
+_BAG_LIMIT = 8_000_000
+
+
+
+def _segment_sum(
+    values: np.ndarray, starts: np.ndarray, lengths: np.ndarray
+) -> np.ndarray:
+    """Sum rows of *values* into the segments described by starts/lengths.
+
+    ``np.add.reduceat`` is surprisingly slow on a 2-D array here: one call per
+    batch of 64 chunks cost 57 ms, a third of the whole index build. A prefix
+    sum plus two gathers does the same work in a couple of vectorised passes.
+    """
+    if values.shape[0] == 0:
+        return np.zeros((len(lengths), values.shape[1]), dtype=values.dtype)
+    cumulative = np.cumsum(values, axis=0, dtype=np.float32)
+    ends = starts + lengths - 1
+    sums = cumulative[ends].astype(values.dtype, copy=True)
+    previous = starts - 1
+    has_previous = previous >= 0
+    if has_previous.any():
+        sums[has_previous] -= cumulative[previous[has_previous]]
+    sums[lengths == 0] = 0
+    return sums
+
+
 class VortexEmbedderV4:
     """Thread-safe v4 embedder with SIF+PC and native LF4/LF2 dequantization.
 
@@ -817,10 +971,10 @@ class VortexEmbedderV4:
         sif_a: float = 0.05,
         sif_pc: float = 1.0,
         pc_k: int = 1,
-        matryoshka_dim: Optional[int] = None,
-        model_kwargs: Optional[dict] = None,
-        tokenizer_kwargs: Optional[dict] = None,
-        pooling: Optional[str] = None,
+        matryoshka_dim: int | None = None,
+        model_kwargs: dict | None = None,
+        tokenizer_kwargs: dict | None = None,
+        pooling: str | None = None,
     ) -> None:
         self._model_id = _MODEL_ALIASES.get(model_id, model_id)
         self.sif_a = sif_a
@@ -832,8 +986,8 @@ class VortexEmbedderV4:
         self._tokenizer_kwargs = tokenizer_kwargs or {}
         self._model = None
         self._lock = threading.Lock()
-        self._sif_weights: Optional[np.ndarray] = None
-        self._pc_directions: Optional[np.ndarray] = None
+        self._sif_weights: np.ndarray | None = None
+        self._pc_directions: np.ndarray | None = None
 
     @property
     def dim(self) -> int:
@@ -887,7 +1041,7 @@ class VortexEmbedderV4:
                     if self.matryoshka_dim is not None:
                         self._model.matryoshka_dim = self.matryoshka_dim
 
-    def fit_corpus(self, texts: List[str]) -> None:
+    def fit_corpus(self, texts: list[str]) -> None:
         """Fit SIF IDF and PC removal on a corpus (do this before embedding)."""
         self._ensure_loaded()
         assert self._model is not None
@@ -905,7 +1059,7 @@ class VortexEmbedderV4:
         assert self._model is not None
         return self._model.encode(text, normalize=True)
 
-    def embed_batch(self, texts: List[str]) -> npt.NDArray[np.float32]:
+    def embed_batch(self, texts: list[str]) -> npt.NDArray[np.float32]:
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
         self._ensure_loaded()
@@ -917,7 +1071,7 @@ class VortexEmbedderV4:
         text: str,
         *,
         normalize: bool = True,
-        truncate_dim: Optional[int] = None,
+        truncate_dim: int | None = None,
     ) -> npt.NDArray[np.float32]:
         self._ensure_loaded()
         assert self._model is not None
@@ -925,10 +1079,10 @@ class VortexEmbedderV4:
 
     def encode_batch(
         self,
-        texts: List[str],
+        texts: list[str],
         *,
         normalize: bool = True,
-        truncate_dim: Optional[int] = None,
+        truncate_dim: int | None = None,
     ) -> npt.NDArray[np.float32]:
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
@@ -940,9 +1094,9 @@ class VortexEmbedderV4:
         self,
         query: str,
         index: np.ndarray,
-        paths: Optional[List[str]] = None,
+        paths: list[str] | None = None,
         top_k: int = 10,
-    ) -> List[dict]:
+    ) -> list[dict]:
         """Search index for query. Returns list of {path, score, rank}."""
         q_emb = self.embed(query)
         scores = index @ q_emb

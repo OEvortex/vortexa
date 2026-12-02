@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vortexa"
-version = "0.3.10"
+version = "0.4.2"
 description = "Codebase indexing and semantic search engine"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,7 +32,7 @@ dependencies = [
     "tantivy>=0.25.0",
     "msgpack>=1.0.0",
     "zstandard>=0.21.0",
-    "bm25s>=0.2.0",
+    "threadpoolctl>=3.1.0",
     "pathspec>=0.12.0",
     "huggingface-hub>=0.20.0",
     "tokenizers>=0.19.0",
@@ -40,6 +40,11 @@ dependencies = [
     "fastmcp>=3.2.0",
     "tree-sitter-language-pack>=0.1.0",
 ]
+
+[project.optional-dependencies]
+# tokenizers 1.0 rewrote the BERT normalizer: 7x faster encoding on the same
+# token ids (7k chunks: 3.1 s -> 0.4 s). Pre-release, so it is opt-in.
+fast = ["tokenizers>=1.0.0rc4"]
 
 
 [project.scripts]

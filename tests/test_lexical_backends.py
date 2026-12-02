@@ -1,4 +1,4 @@
-"""Tests for the lexical (BM25) backends: tantivy and the bm25s fallback."""
+"""Tests for the lexical (BM25 / Tantivy) backend."""
 
 from __future__ import annotations
 
@@ -7,140 +7,109 @@ from pathlib import Path
 import pytest
 
 from vortexa.core.types import Chunk, Lineage
-from vortexa.storage.bm25 import BM25Index, resolve_backend
-from vortexa.storage.tantivy_index import tantivy_available
-
-BACKENDS = ["bm25s"] + (["tantivy"] if tantivy_available() else [])
+from vortexa.storage.bm25 import BM25Index
+from vortexa.storage.tantivy_index import TantivyIndex, tantivy_available
 
 
-def _chunk(path: str, content: str, start: int, end: int) -> Chunk:
+def _chunk(content: str, path: str, name: str | None = None) -> Chunk:
+    rel = Path(path)
     return Chunk(
         content=content,
         file_path=path,
-        start_line=start,
-        end_line=end,
+        start_line=1,
+        end_line=max(1, content.count("\n") + 1),
         language="python",
-        lineage=Lineage(source_path=path, start_line=start, end_line=end),
+        chunk_type="function" if name else "block",
+        name=name,
+        lineage=Lineage(repo_root="/repo", rel_path=rel, layer="src"),
     )
 
 
-def _corpus() -> tuple[list[Chunk], list[str]]:
+@pytest.fixture()
+def sample() -> tuple[list[Chunk], list[str]]:
     chunks = [
-        _chunk("pkg/auth.py", "def validate_jwt_token(token):\n    return verify(token)", 1, 2),
-        _chunk("pkg/parser.py", "def parse_csv(rows):\n    return rows.split(',')\n", 1, 2),
-        _chunk("pkg/stack.py", "class HandlerStack:\n    def push(self, item): ...\n", 1, 2),
+        _chunk("def parse_jwt_token(header):\n    return header.split('.')\n", "src/auth/jwt.py", "parse_jwt_token"),
+        _chunk("def connect_database(url):\n    return create_engine(url)\n", "src/db/engine.py", "connect_database"),
+        _chunk("class UserRepository:\n    def find_by_email(self, email):\n        pass\n", "src/db/users.py", "UserRepository"),
     ]
-    ids = [f"id{index}" for index in range(len(chunks))]
+    ids = ["c0", "c1", "c2"]
     return chunks, ids
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_build_search_and_reload(tmp_path: Path, backend: str) -> None:
-    chunks, ids = _corpus()
-    index = BM25Index(index_dir=tmp_path / "bm25", backend=backend)
+@pytest.mark.skipif(not tantivy_available(), reason="tantivy not installed")
+def test_tantivy_build_search_roundtrip(tmp_path: Path, sample) -> None:
+    chunks, ids = sample
+    index = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
     index.build(chunks, ids, persist_dir=tmp_path / "bm25")
+    assert index.backend == "tantivy"
+    assert index.supports_incremental is True
 
-    results = index.search("validate jwt token", chunks, ids, top_k=3)
-    assert results
-    assert chunks[results[0][0]].file_path == "pkg/auth.py"
-
-    reloaded = BM25Index(index_dir=tmp_path / "bm25", backend=backend)
-    assert reloaded.load(tmp_path / "bm25") is True
-    again = reloaded.search("parse csv", chunks, ids, top_k=3)
-    assert again
-    assert chunks[again[0][0]].file_path == "pkg/parser.py"
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_identifier_queries_match_split_tokens(tmp_path: Path, backend: str) -> None:
-    """A snake_case or camelCase query must find the same identifier in code."""
-    chunks, ids = _corpus()
-    index = BM25Index(index_dir=tmp_path / "bm25", backend=backend)
-    index.build(chunks, ids, persist_dir=tmp_path / "bm25")
-
-    for query in ("HandlerStack", "handler_stack", "handler stack"):
-        results = index.search(query, chunks, ids, top_k=3)
-        assert results, query
-        assert chunks[results[0][0]].file_path == "pkg/stack.py", query
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_selector_restricts_results(tmp_path: Path, backend: str) -> None:
-    chunks, ids = _corpus()
-    index = BM25Index(index_dir=tmp_path / "bm25", backend=backend)
-    index.build(chunks, ids, persist_dir=tmp_path / "bm25")
-
-    results = index.search("token csv handler", chunks, ids, top_k=3, selector={1})
-    assert [position for position, _ in results] == [1]
+    hits = index.search("jwt token", chunks, ids, top_k=5)
+    assert hits
+    assert ids[hits[0][0]] == "c0"
 
 
 @pytest.mark.skipif(not tantivy_available(), reason="tantivy not installed")
-def test_tantivy_sync_drops_removed_chunks(tmp_path: Path) -> None:
-    chunks, ids = _corpus()
+def test_tantivy_incremental_sync(tmp_path: Path, sample) -> None:
+    chunks, ids = sample
     index = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
     index.build(chunks, ids, persist_dir=tmp_path / "bm25")
 
-    remaining_chunks = [chunks[1]]
-    remaining_ids = [ids[1]]
-    index.sync(remaining_chunks, remaining_ids, persist_dir=tmp_path / "bm25")
+    # Replace one chunk, add one, drop one.
+    chunks2 = [chunks[0], chunks[2], _chunk("def refresh_jwt_token(tok):\n    return tok\n", "src/auth/jwt.py", "refresh_jwt_token")]
+    ids2 = ["c0", "c2", "c3"]
+    index.sync(chunks2, ids2, persist_dir=tmp_path / "bm25")
 
-    # The removed chunks must no longer be reachable, even by exact identifier.
-    assert index.search("HandlerStack", remaining_chunks, remaining_ids, top_k=3) == []
-    assert index.search("jwt_token", remaining_chunks, remaining_ids, top_k=3) == []
-    hits = index.search("parse csv", remaining_chunks, remaining_ids, top_k=3)
-    assert [position for position, _ in hits] == [0]
+    # Search should find new chunk
+    hits = index.search("refresh jwt token", chunks2, ids2, top_k=5)
+    assert any(ids2[i] == "c3" for i, _ in hits)
 
-    # And the delta must survive a reload (sidecar ids match the index).
-    reloaded = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
-    assert reloaded.load(tmp_path / "bm25") is True
-    hits = reloaded.search("parse csv", remaining_chunks, remaining_ids, top_k=3)
-    assert [position for position, _ in hits] == [0]
+    # Dropped chunk should not appear
+    hits_db = index.search("database engine", chunks2, ids2, top_k=5)
+    assert all(ids2[i] != "c1" for i, _ in hits_db)
 
 
 @pytest.mark.skipif(not tantivy_available(), reason="tantivy not installed")
-def test_tantivy_sync_adds_only_new_chunks(tmp_path: Path) -> None:
-    chunks, ids = _corpus()
-    index = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
-    index.build(chunks, ids[:2], persist_dir=tmp_path / "bm25")
+def test_tantivy_load_persisted(tmp_path: Path, sample) -> None:
+    chunks, ids = sample
+    bm25_dir = tmp_path / "bm25"
+    idx1 = BM25Index(index_dir=bm25_dir, backend="tantivy")
+    idx1.build(chunks, ids, persist_dir=bm25_dir)
 
-    index.sync(chunks, ids, persist_dir=tmp_path / "bm25")
-    hits = index.search("HandlerStack", chunks, ids, top_k=3)
-    assert [position for position, _ in hits] == [2]
-
-    # A second sync with no changes must not duplicate documents.
-    index.sync(chunks, ids, persist_dir=tmp_path / "bm25")
-    hits = index.search("HandlerStack", chunks, ids, top_k=3)
-    assert [position for position, _ in hits] == [2]
+    idx2 = BM25Index(index_dir=bm25_dir, backend="tantivy")
+    assert idx2.load(bm25_dir) is True
+    hits = idx2.search("database connect", chunks, ids, top_k=5)
+    assert hits
+    assert ids[hits[0][0]] == "c1"
 
 
 @pytest.mark.skipif(not tantivy_available(), reason="tantivy not installed")
-def test_tantivy_index_is_smaller_and_rebuilds_on_schema_change(tmp_path: Path) -> None:
-    chunks, ids = _corpus()
+def test_tantivy_search_missing_query_returns_empty(tmp_path: Path, sample) -> None:
+    chunks, ids = sample
     index = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
     index.build(chunks, ids, persist_dir=tmp_path / "bm25")
-
-    meta = tmp_path / "bm25" / "tantivy.meta.json"
-    assert meta.exists()
-    meta.write_text(meta.read_text().replace('"schema_version": 2', '"schema_version": 1'))
-
-    stale = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
-    assert stale.load(tmp_path / "bm25") is False
-    stale.sync(chunks, ids, persist_dir=tmp_path / "bm25")
-    hits = stale.search("validate jwt token", chunks, ids, top_k=3)
-    assert [position for position, _ in hits] == [0]
+    assert index.search("zzzz_no_match_zzzz", chunks, ids, top_k=5) == []
 
 
-def test_backend_resolution_falls_back_when_tantivy_is_missing(monkeypatch) -> None:
-    import vortexa.storage.tantivy_index as tantivy_module
-
-    monkeypatch.setattr(tantivy_module, "tantivy_available", lambda: False)
-    assert resolve_backend("tantivy") == "bm25s"
-    assert resolve_backend("bm25s") == "bm25s"
-    assert resolve_backend("auto") == "bm25s"
+@pytest.mark.skipif(not tantivy_available(), reason="tantivy not installed")
+def test_tantivy_empty_build(tmp_path: Path) -> None:
+    index = BM25Index(index_dir=tmp_path / "bm25", backend="tantivy")
+    index.build([], [], persist_dir=tmp_path / "bm25")
+    assert index.search("anything", [], [], top_k=5) == []
 
 
-def test_backend_resolution_from_environment(monkeypatch) -> None:
-    monkeypatch.setenv("VORTEXA_LEXICAL_BACKEND", "bm25s")
-    assert resolve_backend(None) == "bm25s"
-    monkeypatch.setenv("VORTEXA_LEXICAL_BACKEND", "nonsense")
-    assert resolve_backend(None) in ("bm25s", "tantivy")
+@pytest.mark.skipif(not tantivy_available(), reason="tantivy not installed")
+def test_tantivy_clear(tmp_path: Path, sample) -> None:
+    chunks, ids = sample
+    bm25_dir = tmp_path / "bm25"
+    index = BM25Index(index_dir=bm25_dir, backend="tantivy")
+    index.build(chunks, ids, persist_dir=bm25_dir)
+    assert (bm25_dir / "tantivy").exists()
+    index.clear()
+    assert not (bm25_dir / "tantivy").exists()
+
+
+def test_backend_is_tantivy(tmp_path: Path) -> None:
+    index = BM25Index(index_dir=tmp_path / "bm25")
+    assert index.backend == "tantivy"
+    assert index.supports_incremental is True

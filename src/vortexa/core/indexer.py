@@ -16,6 +16,8 @@ import os
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
@@ -40,8 +42,9 @@ from vortexa.core.types import (
 from vortexa.search.search import search as _search
 from vortexa.storage.bm25 import BM25Index
 from vortexa.storage.chunk_log import ChunkLog
-from vortexa.storage.vector_store import VectorStore
-from vortexa.storage.walker import walk_entries
+from vortexa.storage.scan_cache import ScanCache
+from vortexa.storage.vector_store import VectorStore, stored_bits, vector_bits
+from vortexa.storage.walker import WalkStats, walk_entries
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +53,10 @@ _MAX_FILE_BYTES = 1_000_000  # 1 MB
 # trusted, because mtimes can be restored by tools like rsync or tar.
 _STAT_TRUST_MARGIN_NS = 2_000_000_000
 _DEFAULT_MODEL_ID = "VTXAI/vtx-embed-7M-lf2"
-_DEFAULT_EMBED_BATCH_SIZE = 64
+# 64 left the tokenizer's thread pool half idle; from 256 up the embed phase is
+# flat (1.6 s for 7k chunks) while smaller batches give smoother progress, so 256
+# it is.
+_DEFAULT_EMBED_BATCH_SIZE = 256
 
 # Hash of the chunking logic for memoization — bump when chunking changes
 _CHUNKING_LOGIC_VERSION = "2"
@@ -141,6 +147,25 @@ def _stat_key_str(path: str) -> tuple[int, int] | None:
     except OSError:
         return None
     return (st.st_size, st.st_mtime_ns)
+
+
+@contextmanager
+def _single_threaded_blas() -> Iterator[None]:
+    """Run the embedding loop without a multi-threaded BLAS.
+
+    The tokenizer parallelises internally with its own thread pool, while
+    OpenBLAS spins waiting for work between the (tiny) pooling matrix products.
+    Left at its default of one thread per core they fight for cores: embedding
+    7k chunks took 11.0 s with 8 BLAS threads and 3.8 s with one. Nothing in this
+    loop is large enough to benefit from BLAS threading anyway.
+    """
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:  # pragma: no cover - optional dependency
+        yield
+        return
+    with threadpool_limits(limits=1):
+        yield
 
 
 def _stat_many(paths: list[str]) -> list[tuple[int, int] | None]:
@@ -313,8 +338,8 @@ class CodebaseIndexer:
 
     @property
     def lexical_backend(self) -> str:
-        """Name of the active lexical backend (``tantivy`` or ``bm25s``)."""
-        return self.bm25_index.backend
+        """Name of the active lexical backend (always ``tantivy``)."""
+        return "tantivy"
 
     def index(
         self,
@@ -416,6 +441,18 @@ class CodebaseIndexer:
         if force:
             self._reset_in_memory()
         else:
+            quick = self._quick_no_op(extensions)
+            if quick is not None:
+                emit_progress(
+                    progress,
+                    "scan",
+                    current=quick.indexed_files,
+                    total=quick.indexed_files,
+                    message="Index is up to date",
+                    elapsed=elapsed(),
+                )
+                self._last_stats = quick
+                return quick
             self._ensure_loaded()
 
         emit_progress(
@@ -428,7 +465,7 @@ class CodebaseIndexer:
         # Collect candidates with a single (threaded) stat per file: it feeds
         # both the size limit and the unchanged-file check below. Paths stay as
         # strings so no Path objects are built for files we do not touch.
-        walked = list(walk_entries(self.root, extensions))
+        walked = self._cached_or_walk(extensions, force)
         stat_keys = _stat_many([path_str for _relative, path_str in walked])
         candidates: list[tuple[str, str, tuple[int, int]]] = [
             (rel, path_str, stat_key)
@@ -651,21 +688,22 @@ class CodebaseIndexer:
                     elapsed=elapsed(),
                 )
                 batch_size = self.embed_batch_size
-                for start in range(0, total_embed, batch_size):
-                    end = min(start + batch_size, total_embed)
-                    batch = embed_texts[start:end]
-                    batch_vectors = self._encode_texts(batch)
-                    rows = embed_rows[start:end]
-                    embeddings[rows] = np.asarray(batch_vectors, dtype=np.float32)
-                    emit_progress(
-                        progress,
-                        "embed",
-                        current=end,
-                        total=total_embed,
-                        message="Embedding chunks",
-                        detail="",
-                        elapsed=elapsed(),
-                    )
+                with _single_threaded_blas():
+                    for start in range(0, total_embed, batch_size):
+                        end = min(start + batch_size, total_embed)
+                        batch = embed_texts[start:end]
+                        batch_vectors = self._encode_texts(batch)
+                        rows = embed_rows[start:end]
+                        embeddings[rows] = np.asarray(batch_vectors, dtype=np.float32)
+                        emit_progress(
+                            progress,
+                            "embed",
+                            current=end,
+                            total=total_embed,
+                            message="Embedding chunks",
+                            detail="",
+                            elapsed=elapsed(),
+                        )
             else:
                 emit_progress(
                     progress,
@@ -699,7 +737,7 @@ class CodebaseIndexer:
 
         # Keyword index sync. With the tantivy backend this only touches the
         # chunks that were added or removed, so an incremental run costs
-        # O(changed chunks); the bm25s fallback still rebuilds everything.
+        # O(changed chunks); tantivy supports incremental updates.
         sync_keyword_index(full=force, total=len(self.chunks) if force else len(new_chunks))
         self.file_hashes = current_files
 
@@ -1336,6 +1374,86 @@ class CodebaseIndexer:
         if not self._state_loaded:
             self._load_state()
 
+    def _quick_no_op(self, extensions: Sequence[str]) -> IndexStats | None:
+        """Report an up-to-date index without loading it.
+
+        Loading a large index means parsing every chunk row and reading the
+        whole vector matrix, which dwarfs the work an unchanged repository
+        needs: one ``stat`` per file. This compares the stored file stamps
+        against a fresh scan and, when they all match, answers from the metadata
+        row alone.
+        """
+        if self._state_loaded or self._needs_full_save:
+            return None
+        if not (self.index_dir / "chunks.log").exists():
+            return None
+        # A pending layout migration is only detected by loading, so let the
+        # slow path run and convert the index once.
+        if stored_bits(self.index_dir) != vector_bits():
+            return None
+        if self.chunk_log.codec_outdated(self.index_dir / "chunks.log"):
+            return None
+        if self._has_legacy_artifacts():
+            return None
+        try:
+            env = lmdb.open(str(self.index_dir / "state.lmdb"), readonly=True,
+                            lock=False, max_dbs=10)
+            try:
+                with env.begin() as txn:
+                    meta_db = env.open_db(b"index_meta", txn=txn)
+                    fs_db = env.open_db(b"file_stats", txn=txn)
+                    meta = {bytes(k): bytes(v) for k, v in txn.cursor(db=meta_db)}
+                    stored = {
+                        bytes(k).decode(): _decode_stat_key(v)
+                        for k, v in txn.cursor(db=fs_db)
+                    }
+            finally:
+                env.close()
+        except (lmdb.Error, ValueError):
+            return None
+        if meta.get(b"model_id", b"").decode() != self.model_id:
+            return None
+
+        walked = self._cached_or_walk(extensions, force=False)
+        paths = [path_str for _relative, path_str in walked]
+        keys = _stat_many(paths)
+        current: dict[str, tuple[int, int]] = {}
+        for (rel, _path_str), stat_key in zip(walked, keys, strict=False):
+            if stat_key is None or stat_key[0] > _MAX_FILE_BYTES:
+                continue
+            current[rel] = stat_key
+        if current != stored:
+            return None
+
+        if b"chunk_count" not in meta:
+            return None  # written by an older version: load once and store it
+        chunks = int(meta.get(b"chunk_count", b"0").decode() or 0)
+        files = int(meta.get(b"file_count", b"0").decode() or 0)
+        return IndexStats(
+            indexed_files=files,
+            total_chunks=chunks,
+            up_to_date=True,
+            languages={},
+        )
+
+    def _cached_or_walk(self, extensions: Sequence[str], force: bool) -> list[tuple[str, str]]:
+        """Return the file list from the scan cache, or walk the tree.
+
+        The cache turns an unchanged tree from a full walk into one stat per
+        directory, which is what keeps a no-op run from growing with the size of
+        the repository.
+        """
+        cache = ScanCache(self.index_dir)
+        if not force:
+            cached = cache.load(self.root.resolve(), extensions)
+            if cached is not None:
+                return cached
+
+        stats = WalkStats()
+        walked = list(walk_entries(self.root, extensions, stats))
+        cache.save(self.root.resolve(), extensions, walked, stats)
+        return walked
+
     def _ensure_gitignore(self) -> None:
         """Auto-add .vortexa to .gitignore if it exists."""
         try:
@@ -1457,6 +1575,8 @@ class CodebaseIndexer:
                     db=meta_db,
                 )
                 txn.put(b"scan_ns", str(self._scan_wall_ns).encode(), db=meta_db)
+                txn.put(b"chunk_count", str(len(self.chunks)).encode(), db=meta_db)
+                txn.put(b"file_count", str(len(self.file_hashes)).encode(), db=meta_db)
         finally:
             env.close()
 
@@ -1476,18 +1596,16 @@ class CodebaseIndexer:
         """True when files from an older index layout are still on disk."""
         if (self.index_dir / "trigram").exists() or (self.index_dir / "vectors.npy").exists():
             return True
-        if self.bm25_index.backend == "tantivy":
-            return any(
-                entry.is_file() and not entry.name.startswith("tantivy")
-                for entry in (self.index_dir / "bm25").glob("*")
-            )
-        return False
+        return any(
+            entry.is_file() and not entry.name.startswith("tantivy")
+            for entry in (self.index_dir / "bm25").glob("*")
+        )
 
     def _prune_legacy_artifacts(self) -> None:
         """Delete index files that only older versions wrote.
 
         ``trigram/`` (a fuzzy-match cache), ``vectors.npy`` (the float32 matrix)
-        and the bm25s tables are dead weight once the current format is in use:
+        and legacy lexical tables are dead weight once the current format is in use:
         they are never read again, but they are never overwritten either.
         """
         import shutil
@@ -1502,11 +1620,10 @@ class CodebaseIndexer:
             legacy_vectors.unlink(missing_ok=True)
             logger.debug("Removed legacy vectors.npy")
 
-        if self.bm25_index.backend == "tantivy":
-            for entry in (self.index_dir / "bm25").glob("*"):
-                if entry.is_file() and not entry.name.startswith("tantivy"):
-                    entry.unlink(missing_ok=True)
-                    logger.debug("Removed legacy lexical file %s", entry.name)
+        for entry in (self.index_dir / "bm25").glob("*"):
+            if entry.is_file() and not entry.name.startswith("tantivy"):
+                entry.unlink(missing_ok=True)
+                logger.debug("Removed legacy lexical file %s", entry.name)
 
     def _compact_state_lmdb(self, lmdb_path: Path) -> None:
         """Reclaim pages freed by older index layouts.
@@ -1651,6 +1768,11 @@ class CodebaseIndexer:
                     for cid, chunk in zip(self.chunk_ids, self.chunks, strict=False)
                     if chunk.chunk_hash
                 }
+
+                if txn.get(b"chunk_count", db=meta_db) is None:
+                    # Written by an older version: saves now record the counts the
+                    # fast no-op path reports.
+                    self._needs_full_save = True
 
                 include_text = txn.get(b"include_text_files", db=meta_db)
                 if include_text is not None:
