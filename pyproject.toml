@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vortexa"
-version = "0.3.8"
+version = "0.3.9"
 description = "Codebase indexing and semantic search engine"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +29,8 @@ classifiers = [
 dependencies = [
     "numpy>=1.24.0",
     "lmdb>=1.4.0",
+    "tantivy>=0.25.0",
+    "msgpack>=1.0.0",
     "bm25s>=0.2.0",
     "pathspec>=0.12.0",
     "huggingface-hub>=0.20.0",

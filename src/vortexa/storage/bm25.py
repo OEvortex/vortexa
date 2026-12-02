@@ -1,13 +1,26 @@
-"""BM25 sparse index using bm25s for lexical code search.
+"""Lexical (BM25) index for code chunk search.
 
-Uses bm25s (numpy-based) instead of whoosh for ~10x faster index builds.
-Provides persistent BM25 indexing with identifier-aware tokenization.
+Two interchangeable backends live behind :class:`BM25Index`:
+
+``tantivy`` (:mod:`vortexa.storage.tantivy_index`)
+    Rust search engine, MIT licence, prebuilt wheels. Persistent memory-mapped
+    index with real incremental updates — adding a few chunks or deleting a file
+    costs milliseconds. Default when the ``tantivy`` package is importable.
+
+``bm25s`` (this module)
+    Pure NumPy/Scipy implementation. Its BM25 statistics are baked into a dense
+    score matrix at index time, so any change forces a full rebuild of the whole
+    corpus. Kept as a fallback for environments where tantivy cannot be
+    installed.
+
+Select with ``VORTEXA_LEXICAL_BACKEND=auto|tantivy|bm25s``.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -17,15 +30,44 @@ from vortexa.search.tokens import enrich_for_bm25, tokenize
 
 logger = logging.getLogger(__name__)
 
+_BACKEND_ENV = "VORTEXA_LEXICAL_BACKEND"
 
-class BM25Index:
-    """BM25 sparse index for code chunk search using bm25s."""
+
+def resolve_backend(preference: str | None = None) -> str:
+    """Resolve which lexical backend to use.
+
+    :param preference: ``"auto"``, ``"tantivy"`` or ``"bm25s"``; defaults to the
+        ``VORTEXA_LEXICAL_BACKEND`` environment variable, then ``"auto"``.
+    :return: ``"tantivy"`` or ``"bm25s"``.
+    """
+    choice = (preference or os.environ.get(_BACKEND_ENV) or "auto").strip().lower()
+    if choice not in ("auto", "tantivy", "bm25s"):
+        logger.warning("Unknown lexical backend %r, using auto", choice)
+        choice = "auto"
+
+    from vortexa.storage.tantivy_index import tantivy_available
+
+    have_tantivy = tantivy_available()
+    if choice == "tantivy":
+        if not have_tantivy:
+            logger.warning("tantivy is not installed, falling back to bm25s")
+            return "bm25s"
+        return "tantivy"
+    if choice == "bm25s":
+        return "bm25s"
+    return "tantivy" if have_tantivy else "bm25s"
+
+
+class _BM25sBackend:
+    """Pure-Python fallback backed by ``bm25s`` (full rebuilds only)."""
+
+    name = "bm25s"
+    supports_incremental = False
 
     def __init__(self, index_dir: Path | None = None) -> None:
         self._index_dir = index_dir
         self._index = None
         self._corpus_ids: list[str] = []
-        self._tokenized_corpus = None
 
     def build(
         self,
@@ -81,6 +123,17 @@ class BM25Index:
             self._save(index_dir, chunk_ids)
         if progress is not None:
             progress(total, total)
+
+    def sync(
+        self,
+        chunks: list[Chunk],
+        chunk_ids: list[str],
+        persist_dir: Path | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        full: bool = False,
+    ) -> None:
+        """bm25s has no incremental update API, so this is always a rebuild."""
+        self.build(chunks, chunk_ids, persist_dir=persist_dir, progress=progress)
 
     def _save(self, index_dir: Path, chunk_ids: list[str]) -> None:
         """Persist the BM25 index to disk."""
@@ -180,3 +233,83 @@ class BM25Index:
                 shutil.rmtree(save_dir)
         self._index = None
         self._corpus_ids = []
+
+
+class BM25Index:
+    """Sparse lexical index used by the hybrid retriever.
+
+    Delegates to a Tantivy-backed index when available (incremental, memory
+    mapped) and to ``bm25s`` otherwise.
+    """
+
+    def __init__(self, index_dir: Path | None = None, backend: str | None = None) -> None:
+        """Initialize the index.
+
+        :param index_dir: Base directory for persisted state.
+        :param backend: ``"auto"``, ``"tantivy"`` or ``"bm25s"``.
+        """
+        self._index_dir = index_dir
+        self._backend_name = resolve_backend(backend)
+        if self._backend_name == "tantivy":
+            from vortexa.storage.tantivy_index import TantivyIndex
+
+            self._impl: TantivyIndex | _BM25sBackend = TantivyIndex(index_dir)
+        else:
+            self._impl = _BM25sBackend(index_dir)
+
+    @property
+    def backend(self) -> str:
+        """Name of the active backend (``"tantivy"`` or ``"bm25s"``)."""
+        return self._backend_name
+
+    @property
+    def supports_incremental(self) -> bool:
+        """True when ``sync`` applies deltas instead of rebuilding the corpus."""
+        return bool(getattr(self._impl, "supports_incremental", False))
+
+    def build(
+        self,
+        chunks: list[Chunk],
+        chunk_ids: list[str],
+        persist_dir: Path | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> None:
+        """Rebuild the index from scratch."""
+        self._impl.build(chunks, chunk_ids, persist_dir=persist_dir, progress=progress)
+
+    def sync(
+        self,
+        chunks: list[Chunk],
+        chunk_ids: list[str],
+        persist_dir: Path | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        full: bool = False,
+    ) -> None:
+        """Apply only the delta between the index and ``chunk_ids``.
+
+        Falls back to a full rebuild for backends without incremental support.
+        """
+        sync = getattr(self._impl, "sync", None)
+        if sync is None:
+            self._impl.build(chunks, chunk_ids, persist_dir=persist_dir, progress=progress)
+            return
+        sync(chunks, chunk_ids, persist_dir=persist_dir, progress=progress, full=full)
+
+    def load(self, index_dir: Path) -> bool:
+        """Load persisted state; returns True on success."""
+        return self._impl.load(index_dir)
+
+    def search(
+        self,
+        query: str,
+        chunks: list[Chunk],
+        chunk_ids: list[str],
+        top_k: int = 10,
+        selector: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        """Return (chunk_index, score) tuples sorted by score descending."""
+        return self._impl.search(query, chunks, chunk_ids, top_k, selector=selector)
+
+    def clear(self) -> None:
+        """Remove the persisted index from disk."""
+        self._impl.clear()

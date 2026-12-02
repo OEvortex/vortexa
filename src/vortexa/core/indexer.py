@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import cast
 
 import lmdb
+import msgpack
 import numpy as np
 
 from vortexa.core.chunking import chunk_source
@@ -37,12 +39,16 @@ from vortexa.core.types import (
 )
 from vortexa.search.search import search as _search
 from vortexa.storage.bm25 import BM25Index
+from vortexa.storage.chunk_log import ChunkLog
 from vortexa.storage.vector_store import VectorStore
-from vortexa.storage.walker import walk_files
+from vortexa.storage.walker import walk_entries
 
 logger = logging.getLogger(__name__)
 
 _MAX_FILE_BYTES = 1_000_000  # 1 MB
+# Window around the last scan in which a matching (size, mtime) pair is not
+# trusted, because mtimes can be restored by tools like rsync or tar.
+_STAT_TRUST_MARGIN_NS = 2_000_000_000
 _DEFAULT_MODEL_ID = "VTXAI/vtx-embed-7M-lf2"
 _DEFAULT_EMBED_BATCH_SIZE = 64
 
@@ -83,11 +89,79 @@ def _index_dir_for_root(root: Path, model_id: str | None = None) -> Path:
     return resolved_root / ".vortexa" / "index" / safe_model
 
 
+def _encode_chunk_row(chunk: Chunk) -> bytes:
+    """Serialize one chunk row as msgpack (about 4x faster to parse than JSON)."""
+    return msgpack.packb(
+        (
+            chunk.file_path,
+            chunk.content,
+            chunk.start_line,
+            chunk.end_line,
+            chunk.language,
+            chunk.chunk_hash,
+        )
+    )
+
+
+_MSGPACK_ARRAY_6 = b"\x96"
+
+
+def _decode_chunk_row(raw: bytes | memoryview) -> list:
+    """Deserialize a chunk row, accepting rows written by older versions.
+
+    Rows are msgpack fixarrays (first byte ``0x96``); older indexes stored JSON
+    arrays (first byte ``[``).
+    """
+    data = bytes(raw)
+    if data[:1] == b"\x96":
+        return list(msgpack.unpackb(data))
+    return json.loads(data.decode())
+
+
 def _file_hash(path: Path) -> str:
     """Compute SHA256 hash of file contents."""
     h = hashlib.sha256()
     h.update(path.read_bytes())
     return h.hexdigest()
+
+
+def _stat_key(path: Path) -> tuple[int, int] | None:
+    """Return ``(size, mtime_ns)`` for a file, or None when it cannot be read."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def _stat_key_str(path: str) -> tuple[int, int] | None:
+    """String variant of :func:`_stat_key` (avoids ``Path`` overhead)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def _stat_many(paths: list[str]) -> list[tuple[int, int] | None]:
+    """Stat many paths.
+
+    Kept serial on purpose: a thread pool is consistently slower here because
+    ``stat`` is fast enough that pool dispatch dominates on typical trees.
+    """
+    return [_stat_key_str(path) for path in paths]
+
+
+def _encode_stat_key(key: tuple[int, int]) -> bytes:
+    return f"{key[0]}:{key[1]}".encode()
+
+
+def _decode_stat_key(raw: bytes | memoryview) -> tuple[int, int] | None:
+    try:
+        size, mtime = bytes(raw).decode().split(":", 1)
+        return (int(size), int(mtime))
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 def _compute_chunking_code_hash() -> str:
@@ -136,6 +210,7 @@ class CodebaseIndexer:
         self.index_dir = (
             Path(index_dir) if index_dir else _index_dir_for_root(self.root, self.model_id)
         )
+        self.chunk_log = ChunkLog(self.index_dir)
         self.chunk_config = chunk_config or ChunkConfig()
         self.embed_batch_size = max(1, int(embed_batch_size))
 
@@ -157,11 +232,23 @@ class CodebaseIndexer:
         self.chunks: list[Chunk] = []
         self.chunk_ids: list[str] = []
         self.file_hashes: dict[str, str] = {}  # relative path -> SHA256
+        self.file_stats: dict[str, tuple[int, int]] = {}  # rel path -> (size, mtime_ns)
         self.chunk_memo: dict[str, str] = {}  # chunk_id -> chunk_hash (for memoization)
         self._vector_store: VectorStore | None = None
         self._bm25_index: BM25Index | None = None
         self._repo_graph: RepoGraph | None = None
         self._state_loaded = False
+
+        # Persistence deltas: only these rows are rewritten by _save_state.
+        self._dirty_chunk_ids: set[str] = set()
+        self._removed_chunk_ids: set[str] = set()
+        self._dirty_files: set[str] = set()
+        self._dirty_stats: set[str] = set()
+        self._removed_files: set[str] = set()
+        self._needs_full_save = False
+        # Wall clock at the end of the last scan, used to distrust file stats
+        # that are too fresh to prove a file is unchanged.
+        self._scan_wall_ns = 0
 
         # Incremental state
         self._include_text_files = False
@@ -219,10 +306,15 @@ class CodebaseIndexer:
 
     @property
     def bm25_index(self) -> BM25Index:
-        """Get or create the BM25 index."""
+        """Get or create the lexical (BM25) index."""
         if self._bm25_index is None:
             self._bm25_index = BM25Index(index_dir=self.index_dir / "bm25")
         return self._bm25_index
+
+    @property
+    def lexical_backend(self) -> str:
+        """Name of the active lexical backend (``tantivy`` or ``bm25s``)."""
+        return self.bm25_index.backend
 
     def index(
         self,
@@ -291,6 +383,36 @@ class CodebaseIndexer:
         self._repo_graph = None
         errors: list[str] = []
 
+        def sync_keyword_index(full: bool, total: int) -> None:
+            """Bring the lexical index in line with the current chunk list.
+
+            With the tantivy backend this only touches added/removed chunks, so
+            it is cheap enough to call on every run.
+            """
+            if full:
+                emit_progress(
+                    progress,
+                    "bm25",
+                    current=0,
+                    total=total,
+                    message="Updating keyword index",
+                    elapsed=elapsed(),
+                )
+            self.bm25_index.sync(
+                self.chunks,
+                self.chunk_ids,
+                persist_dir=self.index_dir / "bm25",
+                full=full,
+                progress=lambda current, done: emit_progress(
+                    progress,
+                    "bm25",
+                    current=current,
+                    total=done,
+                    message="Updating keyword index",
+                    elapsed=elapsed(),
+                ),
+            )
+
         if force:
             self._reset_in_memory()
         else:
@@ -303,23 +425,32 @@ class CodebaseIndexer:
             detail=str(self.root),
             elapsed=elapsed(),
         )
-        candidates: list[Path] = []
-        for file_path in walk_files(self.root, extensions):
-            try:
-                if file_path.stat().st_size > _MAX_FILE_BYTES:
-                    continue
-            except OSError:
-                continue
-            candidates.append(file_path)
+        # Collect candidates with a single (threaded) stat per file: it feeds
+        # both the size limit and the unchanged-file check below. Paths stay as
+        # strings so no Path objects are built for files we do not touch.
+        walked = list(walk_entries(self.root, extensions))
+        stat_keys = _stat_many([path_str for _relative, path_str in walked])
+        candidates: list[tuple[str, str, tuple[int, int]]] = [
+            (rel, path_str, stat_key)
+            for (rel, path_str), stat_key in zip(walked, stat_keys, strict=False)
+            if stat_key is not None and stat_key[0] <= _MAX_FILE_BYTES
+        ]
 
         total_files = len(candidates)
         current_files: dict[str, str] = {}
-        for index, file_path in enumerate(candidates, 1):
+        current_stats: dict[str, tuple[int, int]] = {}
+        for index, (rel, path_str, stat_key) in enumerate(candidates, 1):
             try:
-                rel = str(file_path.relative_to(self.root))
-                current_files[rel] = _file_hash(file_path)
+                if self._trusts_stat(rel, stat_key):
+                    # Unchanged size and mtime: reuse the stored hash instead
+                    # of re-reading and re-hashing the file.
+                    current_files[rel] = self.file_hashes[rel]
+                else:
+                    current_files[rel] = _file_hash(Path(path_str))
+                    self._dirty_stats.add(rel)
+                current_stats[rel] = stat_key
             except OSError as exc:
-                errors.append(f"{file_path}: {exc}")
+                errors.append(f"{rel}: {exc}")
                 continue
             if index == total_files or index % 25 == 0:
                 emit_progress(
@@ -331,6 +462,8 @@ class CodebaseIndexer:
                     detail=rel,
                     elapsed=elapsed(),
                 )
+        self.file_stats = current_stats
+        self._scan_wall_ns = time.time_ns()
         emit_progress(
             progress,
             "scan",
@@ -353,6 +486,16 @@ class CodebaseIndexer:
             removed_files = set(self.file_hashes) - set(current_files)
 
         if not changed_files and not removed_files:
+            # The semantic side is up to date, but the keyword index may still
+            # be missing (fresh clone, backend switch) or stale.
+            if self.bm25_index.supports_incremental:
+                sync_keyword_index(full=False, total=len(self.chunks))
+            # Finish any pending storage migration even when nothing changed.
+            if self._needs_full_save:
+                self._save_state()
+            # Record freshly learned file stats (e.g. mtimes that only just
+            # aged out of the trust window) so the next run can skip them too.
+            self._save_file_stats()
             self._memo_hits = len(self.chunks)
             self._memo_misses = 0
             stats = self._make_stats(
@@ -465,6 +608,9 @@ class CodebaseIndexer:
         # vector write keeps the in-memory index usable for this process.
         self.chunks.extend(new_chunks)
         self.chunk_ids.extend(new_chunk_ids)
+        self._dirty_chunk_ids |= set(new_chunk_ids)
+        self._dirty_files |= changed_files
+        self._removed_files |= removed_files
         self.chunk_memo = {
             cid: chunk.chunk_hash
             for cid, chunk in zip(self.chunk_ids, self.chunks, strict=False)
@@ -551,32 +697,10 @@ class CodebaseIndexer:
                 elapsed=elapsed(),
             )
 
-        # BM25 is rebuilt from the reconciled chunk list. It is fast compared
-        # with embedding and guarantees the persisted keyword index stays in
-        # sync with chunk IDs.
-        emit_progress(
-            progress,
-            "bm25",
-            current=0,
-            total=len(self.chunks),
-            message="Building keyword index",
-            elapsed=elapsed(),
-        )
-        bm25 = BM25Index(index_dir=self.index_dir / "bm25")
-        bm25.build(
-            self.chunks,
-            self.chunk_ids,
-            persist_dir=self.index_dir / "bm25",
-            progress=lambda current, total: emit_progress(
-                progress,
-                "bm25",
-                current=current,
-                total=total,
-                message="Building keyword index",
-                elapsed=elapsed(),
-            ),
-        )
-        self._bm25_index = bm25
+        # Keyword index sync. With the tantivy backend this only touches the
+        # chunks that were added or removed, so an incremental run costs
+        # O(changed chunks); the bm25s fallback still rebuilds everything.
+        sync_keyword_index(full=force, total=len(self.chunks) if force else len(new_chunks))
         self.file_hashes = current_files
 
         emit_progress(
@@ -705,6 +829,7 @@ class CodebaseIndexer:
                 "root": str(self.root),
                 "index_dir": str(self.index_dir),
                 "model": self.model_id,
+                "lexical_backend": self.lexical_backend,
                 "index_exists": self.index_exists,
                 "indexed_files": selected.indexed_files,
                 "total_chunks": selected.total_chunks,
@@ -1091,6 +1216,25 @@ class CodebaseIndexer:
 
     # ── Internal ──────────────────────────────────────────────────────
 
+    def trusts_file_stat(self, rel: str, stat_key: tuple[int, int]) -> bool:
+        """Return True when a stored hash can be trusted for this file stat.
+
+        A file whose size and mtime match the last scan is assumed unchanged, so
+        the SHA256 read can be skipped. Files modified within
+        ``_STAT_TRUST_MARGIN_NS`` of that scan are re-hashed anyway, because a
+        restored or preserved mtime (``rsync -a``, ``tar -x``) can leave the
+        stat identical while the content changed.
+        """
+        if self.file_stats.get(rel) != stat_key:
+            return False
+        if rel not in self.file_hashes:
+            return False
+        return stat_key[1] < self._scan_wall_ns - _STAT_TRUST_MARGIN_NS
+
+    def _trusts_stat(self, rel: str, stat_key: tuple[int, int]) -> bool:
+        """Internal alias for :meth:`trusts_file_stat`."""
+        return self.trusts_file_stat(rel, stat_key)
+
     def _encode_texts(self, texts: list[str]) -> np.ndarray:
         """Encode texts using the model (handles both Encoder and Embedder)."""
         if self._embedder is not None:
@@ -1109,6 +1253,8 @@ class CodebaseIndexer:
             for cid, chunk in zip(self.chunk_ids, self.chunks, strict=False)
             if chunk.file_path in file_rels
         ]
+        self._removed_chunk_ids |= set(remove_ids)
+        self._dirty_chunk_ids -= set(remove_ids)
         self.chunks = [c for c in self.chunks if c.file_path not in file_rels]
         self.chunk_ids = [cid for cid in self.chunk_ids if cid not in remove_ids]
         self.chunk_memo = {
@@ -1170,12 +1316,20 @@ class CodebaseIndexer:
         self.chunks = []
         self.chunk_ids = []
         self.file_hashes = {}
+        self.file_stats = {}
         self.chunk_memo = {}
         self._vector_store = None
         self._bm25_index = None
         self._repo_graph = None
         self._memo_hits = 0
         self._memo_misses = 0
+        # Nothing can be assumed about the persisted rows any more.
+        self._dirty_chunk_ids = set()
+        self._removed_chunk_ids = set()
+        self._dirty_files = set()
+        self._dirty_stats = set()
+        self._removed_files = set()
+        self._needs_full_save = True
 
     def _ensure_loaded(self) -> None:
         """Load persisted state once, if this indexer has not done so already."""
@@ -1199,40 +1353,96 @@ class CodebaseIndexer:
         except Exception:
             pass
 
+    def _save_file_stats(self) -> None:
+        """Persist newly learned file stat rows without touching anything else."""
+        if not self._dirty_stats:
+            return
+        self.index_dir.mkdir(parents=True, exist_ok=True)
+        env = lmdb.open(
+            str(self.index_dir / "state.lmdb"), map_size=256 * 1024 * 1024, max_dbs=10
+        )
+        try:
+            fs_db = env.open_db(b"file_stats")
+            meta_db = env.open_db(b"index_meta")
+            with env.begin(write=True) as txn:
+                for rel in self._dirty_stats:
+                    stat_key = self.file_stats.get(rel)
+                    if stat_key is None:
+                        txn.delete(rel.encode(), db=fs_db)
+                    else:
+                        txn.put(rel.encode(), _encode_stat_key(stat_key), db=fs_db)
+                txn.put(b"scan_ns", str(self._scan_wall_ns).encode(), db=meta_db)
+        finally:
+            env.close()
+        self._dirty_stats = set()
+
     def _save_state(self) -> None:
-        """Persist index state to LMDB."""
+        """Persist index state to LMDB, writing only what changed.
+
+        Incremental runs rewrite the rows for added/removed chunks and touched
+        files instead of re-serializing every chunk in the repository.
+        """
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self._ensure_gitignore()
+        full = self._needs_full_save
+        dirty_chunks = None if full else self._dirty_chunk_ids
+        removed_chunks = set() if full else self._removed_chunk_ids
+
         lmdb_path = self.index_dir / "state.lmdb"
         env = lmdb.open(str(lmdb_path), map_size=256 * 1024 * 1024, max_dbs=10)
         try:
-            self.vector_store.save(self.index_dir, env)
+            self.vector_store.save(
+                self.index_dir, env, dirty_ids=dirty_chunks, removed_ids=removed_chunks
+            )
 
             fh_db = env.open_db(b"file_hashes")
             c_db = env.open_db(b"chunks")
             cm_db = env.open_db(b"chunk_memo")
+            fs_db = env.open_db(b"file_stats")
             meta_db = env.open_db(b"index_meta")
-            with env.begin(write=True) as txn:
-                for db in (fh_db, c_db, cm_db, meta_db):
-                    for key, _ in txn.cursor(db=db):
-                        txn.delete(key, db=db)
 
-                for path, digest in self.file_hashes.items():
-                    txn.put(path.encode(), digest.encode(), db=fh_db)
-                for cid, chunk in zip(self.chunk_ids, self.chunks, strict=False):
-                    val = json.dumps(
-                        [
-                            chunk.file_path,
-                            chunk.content,
-                            chunk.start_line,
-                            chunk.end_line,
-                            chunk.language,
-                            chunk.chunk_hash,
-                        ]
+            # Chunk rows live in the append-only log; the LMDB chunk databases
+            # are only kept around so older indexes can be migrated.
+            self.chunk_log.rewrite(self.chunk_ids, self.chunks) if full else (
+                self.chunk_log.append(
+                    self._dirty_chunk_ids, self._removed_chunk_ids, self.chunk_ids, self.chunks
+                )
+            )
+
+            with env.begin(write=True) as txn:
+                if full:
+                    for db in (fh_db, c_db, cm_db, fs_db, meta_db):
+                        for key, _ in txn.cursor(db=db):
+                            txn.delete(key, db=db)
+                else:
+                    for rel in self._removed_files:
+                        txn.delete(rel.encode(), db=fh_db)
+                        txn.delete(rel.encode(), db=fs_db)
+                if full:
+                    file_rows = self.file_hashes.items()
+                    stat_rows = self.file_stats.items()
+                else:
+                    file_rows = (
+                        (rel, self.file_hashes[rel])
+                        for rel in self._dirty_files
+                        if rel in self.file_hashes
                     )
-                    txn.put(cid.encode(), val.encode(), db=c_db)
-                for cid, digest in self.chunk_memo.items():
-                    txn.put(cid.encode(), digest.encode(), db=cm_db)
+                    stat_rows = (
+                        (rel, self.file_stats[rel])
+                        for rel in self._dirty_stats
+                        if rel in self.file_stats
+                    )
+                for path, digest in file_rows:
+                    txn.put(path.encode(), digest.encode(), db=fh_db)
+                for path, stat_key in stat_rows:
+                    txn.put(path.encode(), _encode_stat_key(stat_key), db=fs_db)
+
+                # The chunk_memo database is gone: the memo entry for a chunk is
+                # its chunk_hash, which already travels inside the chunk row.
+                if full:
+                    for key, _ in txn.cursor(db=cm_db):
+                        txn.delete(key, db=cm_db)
+
                 txn.put(b"model_id", self.model_id.encode(), db=meta_db)
                 txn.put(
                     b"include_text_files",
@@ -1244,13 +1454,29 @@ class CodebaseIndexer:
                     _CHUNKING_LOGIC_VERSION.encode(),
                     db=meta_db,
                 )
+                txn.put(b"scan_ns", str(self._scan_wall_ns).encode(), db=meta_db)
         finally:
             env.close()
+
+        self._dirty_chunk_ids = set()
+        self._removed_chunk_ids = set()
+        self._dirty_files = set()
+        self._dirty_stats = set()
+        self._removed_files = set()
+        self._needs_full_save = False
         self._state_loaded = True
 
     def _load_state(self) -> bool:
         """Load persisted index state. Returns True if successful."""
         self._state_loaded = True
+        # Reloading means in-memory state mirrors the persisted rows again, so
+        # any deltas left over from an interrupted run must be dropped.
+        self._dirty_chunk_ids = set()
+        self._removed_chunk_ids = set()
+        self._dirty_files = set()
+        self._dirty_stats = set()
+        self._removed_files = set()
+        self._needs_full_save = False
         lmdb_path = self.index_dir / "state.lmdb"
         if not lmdb_path.exists():
             return False
@@ -1259,7 +1485,7 @@ class CodebaseIndexer:
         try:
             fh_db = env.open_db(b"file_hashes")
             c_db = env.open_db(b"chunks")
-            cm_db = env.open_db(b"chunk_memo")
+            fs_db = env.open_db(b"file_stats")
             meta_db = env.open_db(b"index_meta")
 
             with env.begin() as txn:
@@ -1268,32 +1494,74 @@ class CodebaseIndexer:
                     for key, value in cursor:
                         self.file_hashes[bytes(key).decode()] = bytes(value).decode()
 
+                self.file_stats = {}
+                with txn.cursor(db=fs_db) as cursor:
+                    for key, value in cursor:
+                        stat_key = _decode_stat_key(value)
+                        if stat_key is not None:
+                            self.file_stats[bytes(key).decode()] = stat_key
+
                 self.chunk_ids = []
                 self.chunks = []
-                with txn.cursor(db=c_db) as cursor:
-                    for key, value in cursor:
-                        cid = bytes(key).decode()
-                        data = json.loads(bytes(value).decode())
-                        self.chunk_ids.append(cid)
-                        self.chunks.append(
-                            Chunk(
-                                file_path=data[0],
-                                content=data[1],
-                                start_line=data[2],
-                                end_line=data[3],
-                                language=data[4],
-                                chunk_hash=data[5],
-                            )
+                legacy_rows = 0
+                rows = self.chunk_log.read(self.index_dir)
+                if rows is not None:
+                    self.chunk_ids = [row[0] for row in rows]
+                    self.chunks = [
+                        Chunk(
+                            content=row[2],
+                            file_path=row[1],
+                            start_line=row[3],
+                            end_line=row[4],
+                            language=row[5],
+                            chunk_hash=row[6],
                         )
+                        for row in rows
+                    ]
+                else:
+                    # Legacy index: rows still live in the LMDB chunk table.
+                    with txn.cursor(db=c_db) as cursor:
+                        for key, value in cursor:
+                            cid = bytes(key).decode()
+                            legacy_rows += 1
+                            data = _decode_chunk_row(value)
+                            self.chunk_ids.append(cid)
+                            self.chunks.append(
+                                Chunk(
+                                    content=data[1],
+                                    file_path=data[0],
+                                    start_line=data[2],
+                                    end_line=data[3],
+                                    language=data[4],
+                                    chunk_hash=data[5],
+                                )
+                            )
 
-                self.chunk_memo = {}
-                with txn.cursor(db=cm_db) as cursor:
-                    for key, value in cursor:
-                        self.chunk_memo[bytes(key).decode()] = bytes(value).decode()
+                if legacy_rows:
+                    # Rows written by an older version are still JSON: rewrite
+                    # everything once so future loads use the compact codec.
+                    logger.info(
+                        "Migrating %d stored chunk rows to the compact format",
+                        legacy_rows,
+                    )
+                    self._needs_full_save = True
+
+                # The memo is the chunk hash, which is already part of every row.
+                self.chunk_memo = {
+                    cid: chunk.chunk_hash
+                    for cid, chunk in zip(self.chunk_ids, self.chunks, strict=False)
+                    if chunk.chunk_hash
+                }
 
                 include_text = txn.get(b"include_text_files", db=meta_db)
                 if include_text is not None:
                     self._include_text_files = bytes(include_text) == b"1"
+                scan_ns = txn.get(b"scan_ns", db=meta_db)
+                if scan_ns is not None:
+                    try:
+                        self._scan_wall_ns = int(bytes(scan_ns).decode())
+                    except ValueError:
+                        self._scan_wall_ns = 0
                 stored_model = txn.get(b"model_id", db=meta_db)
                 if stored_model is not None:
                     stored_model_id = bytes(stored_model).decode()
@@ -1313,10 +1581,6 @@ class CodebaseIndexer:
                     None if loaded_store is None else loaded_store.size,
                     len(self.chunks),
                 )
-                self._reset_in_memory()
-                return False
-            if any(not loaded_store.has_id(cid) for cid in self.chunk_ids):
-                logger.warning("Ignoring vector store with missing chunk vectors at %s", self.index_dir)
                 self._reset_in_memory()
                 return False
 

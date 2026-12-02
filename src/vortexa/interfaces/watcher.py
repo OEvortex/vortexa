@@ -7,6 +7,7 @@ Inspired by cocoindex's live mode with debounced batch updates.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -129,18 +130,25 @@ class IndexWatcher:
         code-only index does not repeatedly see Markdown/JSON files as pending.
         """
         from vortexa.core.language import get_extensions
-        from vortexa.storage.walker import walk_files
+        from vortexa.storage.walker import walk_entries
 
         self._include_text_files = self._indexer.include_text_files
         extensions = get_extensions(self._include_text_files)
         current_hashes: dict[str, str] = {}
+        indexer = self._indexer
 
-        for file_path in walk_files(self._indexer.root, extensions):
+        for rel, path_str in walk_entries(indexer.root, extensions):
             try:
-                if file_path.stat().st_size > 1_000_000:
+                st = os.stat(path_str)
+                if st.st_size > 1_000_000:
                     continue
-                rel = str(file_path.relative_to(self._indexer.root))
-                current_hashes[rel] = self._file_hash(file_path)
+                stat_key = (st.st_size, st.st_mtime_ns)
+                if indexer.trusts_file_stat(rel, stat_key):
+                    # Unchanged size and mtime: reuse the stored digest instead
+                    # of re-reading the file on every poll.
+                    current_hashes[rel] = indexer.file_hashes[rel]
+                else:
+                    current_hashes[rel] = self._file_hash(Path(path_str))
             except OSError:
                 continue
 

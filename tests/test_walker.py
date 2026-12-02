@@ -165,3 +165,47 @@ def test_subdirectory_gitignore_overrides_repo_root() -> None:
 
         result = {str(p.relative_to(repo)) for p in walk_files(sub, [".py", ".log"])}
         assert result == {"backend/important.log"}
+
+def test_negated_dir_glob_reincludes_default_dirs() -> None:
+    """A negation that matches default directory names disables the fast skip."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".gitignore").write_text("!*/\n")
+        for name in ("main.py", "node_modules/x.py", "other/y.py"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+
+        result = {str(p.relative_to(root)) for p in walk_files(root, [".py"])}
+        assert result == {"main.py", "node_modules/x.py", "other/y.py"}
+
+
+def test_nested_gitignore_can_reinclude_a_default_dir() -> None:
+    """A nested negation re-includes a default dir only inside its subtree."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "sub").mkdir()
+        (root / "sub" / ".gitignore").write_text("!__pycache__/\n")
+        for name in ("sub/__pycache__/x.py", "__pycache__/y.py", "sub/a.py"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+
+        result = {str(p.relative_to(root)) for p in walk_files(root, [".py"])}
+        assert result == {"sub/__pycache__/x.py", "sub/a.py"}
+
+
+def test_walk_is_deterministic() -> None:
+    """Identical runs yield identical, sorted output."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name in ("b.py", "a.py", "pkg/c.py", "pkg/nested/d.py"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+
+        first = [str(p.relative_to(root)) for p in walk_files(root, [".py"])]
+        second = [str(p.relative_to(root)) for p in walk_files(root, [".py"])]
+        assert first == second == ["a.py", "b.py", "pkg/c.py", "pkg/nested/d.py"]

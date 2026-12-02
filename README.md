@@ -81,11 +81,11 @@ vortexa can run as a **standalone Python library**, be embedded into any agent, 
 </tr>
 <tr>
 <td><strong>Incremental indexing</strong></td>
-<td>Content-hash memoization means only changed files are re-indexed. Full re-index avoids redundant embedding computations.</td>
+<td>Content-hash memoization means only changed files are re-indexed, and only the changed rows are persisted. Unchanged files are recognised by size and mtime without being read or hashed; chunks live in an append-only log and embeddings in an append-only vector file, so a one-file edit costs a few appends.</td>
 </tr>
 <tr>
 <td><strong>Persistent storage</strong></td>
-<td>LMDB-backed vector store survives restarts. Embedding cache avoids recomputing identical content.</td>
+<td>LMDB-backed vector store and a memory-mapped Tantivy keyword index survive restarts. Embedding cache avoids recomputing identical content.</td>
 </tr>
 <tr>
 <td><strong>Live watch mode</strong></td>
@@ -101,7 +101,7 @@ vortexa can run as a **standalone Python library**, be embedded into any agent, 
 </tr>
 <tr>
 <td><strong>Zero mandatory heavy deps</strong></td>
-<td>Core requires only <code>numpy</code>, <code>lmdb</code>, and <code>pathspec</code>. Model2Vec and tree-sitter are optional extras.</td>
+<td>Core requires only <code>numpy</code>, <code>lmdb</code>, <code>msgpack</code> and <code>pathspec</code>. Model2Vec and tree-sitter are optional extras.</td>
 </tr>
 </table>
 
@@ -596,8 +596,10 @@ vortexa/
 │   └── types.py         # Shared types (Chunk, ChunkConfig, IndexStats, SearchResult, ...)
 ├── storage/
 │   ├── vector_store.py  # LMDB-backed persistent vector store
-│   ├── bm25.py          # BM25 keyword index with persistent storage
-│   └── walker.py        # File system walker with .gitignore support
+│   ├── bm25.py          # Lexical index facade (picks a backend)
+│   ├── chunk_log.py     # Append-only chunk log (msgpack records)
+│   ├── tantivy_index.py # Tantivy BM25 index (incremental, mmap, Rust core)
+│   └── walker.py        # Fast file discovery with .gitignore / .indexignore support
 ├── search/
 │   ├── search.py        # Hybrid search orchestrator (dense + sparse)
 │   ├── ranking.py       # Result ranking & symbol query detection
@@ -721,8 +723,10 @@ graph TD
 | Package | Required | Used For |
 |---------|----------|----------|
 | `numpy` | Yes | Vector operations, embedding inference |
-| `lmdb` | Yes | Persistent vector and chunk metadata storage |
-| `bm25s` | Yes | Fast BM25 keyword index and persistence |
+| `lmdb` | Yes | Chunk metadata, file hashes and vector id map (memory-mapped B+tree) |
+| `msgpack` | Yes | Compact chunk-row encoding: 4x faster to load than JSON |
+| `tantivy` | Yes | Lexical (BM25) index: persistent, memory-mapped, incrementally updated |
+| `bm25s` | Fallback | Pure-Python BM25 used when `tantivy` cannot be installed |
 | `pathspec` | Yes | `.gitignore` pattern matching in file walker |
 | `model2vec` | Optional | Alternative static embeddings |
 | `huggingface-hub` | Yes (default model) | Loading LF2 defaults (`VTXAI/vtx-embed-7M-lf2`, `VTXAI/vtx-embed-1M-lf2`) |
@@ -738,6 +742,25 @@ Install optional groups:
 ```bash
 pip install "vortexa[full]"     # model2vec + sentence-transformers + tree-sitter
 pip install "vortexa[full, mcp]" # everything including MCP server
+```
+
+### Lexical backend
+
+Keyword search runs on [Tantivy](https://github.com/quickwit-oss/tantivy-py) by
+default: a memory-mapped Rust inverted index whose BM25 statistics are computed
+per segment at query time. That makes it incremental — indexing a repository of
+46k chunks takes about 6 s cold, and a one-file change commits in roughly 70 ms
+instead of re-tokenizing everything.
+
+Identifier tokenization (camelCase, PascalCase, acronym and snake_case splitting)
+happens inside Rust through a regex tokenizer, and file paths are indexed in a
+separate field boosted 2x.
+
+`bm25s` remains available as a pure-Python fallback:
+
+```bash
+export VORTEXA_LEXICAL_BACKEND=bm25s   # auto (default) | tantivy | bm25s
+vortexa index                         # persisted indexes self-migrate on the next run
 ```
 
 ---

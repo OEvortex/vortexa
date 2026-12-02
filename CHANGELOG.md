@@ -1,5 +1,140 @@
 # Changelog
 
+## [0.3.9] - Unreleased
+
+### Changed
+- **Lexical index now runs on Tantivy** (`tantivy` crate via `tantivy-py`, MIT). The
+  keyword half of hybrid search is a persistent, memory-mapped Rust inverted index
+  updated by delta: adding or deleting chunks commits in milliseconds instead of
+  re-tokenizing the whole repository.
+- Identifier tokenization (camelCase/PascalCase/acronym splitting, snake_case
+  splitting) now runs inside Rust via a regex tokenizer, so indexing a chunk costs
+  no Python work. `enrich_for_bm25` is no longer applied; file paths are indexed in a
+  dedicated field boosted 2x instead.
+- `bm25s` is kept as an automatic fallback when `tantivy` is unavailable. Select the
+  backend explicitly with `VORTEXA_LEXICAL_BACKEND=auto|tantivy|bm25s`.
+- `BM25Index.sync()` replaces the unconditional rebuild: it diffs the chunk-id set and
+  applies only additions and deletions (full rebuild only for `--force`, a schema
+  change, or the `bm25s` fallback).
+- **Incremental persistence.** `_save_state()` now writes only the rows that changed:
+  chunk rows, chunk-memo rows, file hashes and vector ids for added/removed chunks and
+  touched files, instead of deleting and re-serializing the whole index on every run.
+  A full rewrite is kept for `--force`, a rejected persisted state, and after a
+  chunk removal (row indices shift, so the vector id map is rewritten then).
+- **File-stat fast path.** The scan phase stores `(size, mtime_ns)` per file in a
+  `file_stats` LMDB database and skips the SHA256 read for files whose stat is
+  unchanged, so a large unchanged tree costs `stat()` calls instead of a full read.
+  Files modified within 2 s of the previous scan are re-hashed anyway, because a
+  preserved mtime (`rsync -a`, `tar -x`) can hide a content change. The watcher's
+  change detection uses the same path instead of hashing every file on every poll.
+  Indexes written by older versions upgrade transparently on the next run.
+- **Faster file walking.** `walk_files` now uses `os.scandir` entries (no extra
+  `stat` calls), matches the built-in ignored directories with a set lookup, reads a
+  directory's `.gitignore`/`.indexignore` from the listing it already has, and applies
+  each spec with a single `check_file` call instead of a Python loop over every
+  pattern. Output is unchanged: it was diffed against the previous implementation on
+  six real trees and seven synthetic gitignore trees, and against `git ls-files`.
+- **Path strings instead of `Path` objects.** New `walk_entries()` yields
+  `(relative path, absolute path)` so scans no longer pay for `Path.relative_to()`
+  and object construction per file — that alone was 32 ms of a 96 ms scan. The
+  watcher uses it too.
+- `vortexa status` reports the active `lexical_backend`.
+- Added the `msgpack` dependency for chunk-row encoding.
+
+### Fixed
+- A repository whose keyword index was missing (fresh clone, backend switch) is now
+  repaired on an otherwise no-op `vortexa index` run, instead of silently returning
+  semantic-only results until a file changed.
+
+### Performance (46,041 chunks / 74 MB of Python, measured on one laptop)
+
+| | tantivy | bm25s (previous) |
+|---|---|---|
+| cold keyword index build | 6.1 s | 22.1 s |
+| 1-file incremental re-index | 70 ms | 21.5 s |
+| index size on disk | 21.3 MB | 41.5 MB |
+| lexical query (top-200) | 1.5 ms | 13.1 ms |
+
+### Performance of state persistence (46,041 chunks, 9,819 files)
+
+| `_save_state` | before | after |
+|---|---|---|
+| full rewrite (now only `--force`) | 1.90 s | 1.90 s |
+| incremental, additions only | 1.90 s | **34 ms** |
+| incremental, with a deletion | 1.90 s | **106 ms** |
+
+On a 9,578-chunk repository (1,081 files) a one-file edit now takes 133 ms end to end:
+1 ms in the keyword index, 58 ms saving state and 49 ms scanning (the scan used to take
+435 ms). The remaining scan time is the floor for a correct scan — 19 ms listing
+directories and 18 ms of `stat` calls that cannot be skipped, because a directory's
+mtime does not change when a file's *content* changes.
+
+Directory walking, warm cache, median of 5 runs (old implementation compared against
+this one, identical output on 13 trees):
+
+| tree | before | after |
+|---|---|---|
+| this repository (35 files) | 16.3 ms | 3.3 ms (4.9x) |
+| 1,116 files | 278 ms | 19.3 ms (14.4x) |
+| 4,291 files | 954 ms | 47.3 ms (20.1x) |
+
+### Persistence: LMDB stays, the encoding changed
+
+The key/value store was benchmarked against SQLite (WAL), RocksDB, DuckDB and a raw packed
+format on 9,578 rows of ~1 KB (write / delta write / full load):
+
+| store | full write | delta write | full load | size |
+|---|---|---|---|---|
+| **LMDB + msgpack** | **51 ms** | **2.0 ms** | **20 ms** | 5.0 MB |
+| LMDB + JSON (previous) | 112 ms | 2.1 ms | 78 ms | 5.0 MB |
+| SQLite WAL + msgpack | 129 ms | 1.1 ms | 25 ms | 4.9 MB |
+| RocksDB + msgpack | 178 ms | 18 ms | 94 ms | 0.8 MB |
+| DuckDB + msgpack | 19.6 s | 117 ms | 88 ms | 2.9 MB |
+
+LMDB wins or ties everywhere, so it stays. What changed is what is stored in it:
+
+- **Chunk rows are msgpack, not JSON** — 4x faster to load (78 → 20 ms) and 2x faster to
+  write. Legacy JSON rows are detected per row and migrated to the compact codec by the
+  next index run.
+- **The `chunk_memo` database is gone.** Its value was the chunk hash, which already
+  travels inside every chunk row, so it is derived on load instead of stored (one fewer
+  database, ~9.5k fewer writes per full save).
+- **Vectors moved from `vectors.npy` to an append-only `vectors.bin`.** `np.save`
+  rewrote the whole matrix on every run (10-21 ms for 10 MB, ~50-70 ms for 46k chunks).
+  New rows are now appended and an 8-byte counter is updated; the file is only rewritten
+  when rows are compacted.
+- **Removed vectors become holes instead of shifting rows.** Rows are no longer
+  compacted on deletion (which used to force a full matrix rewrite on every edited file);
+  holes are compacted once they exceed a quarter of the live rows, and searches already
+  skip ids that are not present.
+
+Result on a 9,578-chunk repository: `load()` 316 → **90 ms** (paid by every CLI search,
+status and MCP call), the save phase 58 → **~7 ms**, a one-file edit 133 → **89 ms**.
+
+### Loading the index: 90 → 58 ms
+
+With storage settled, the remaining cost was loading the corpus itself. Profiling showed
+what it was *not*: chunk content is only ~13 ms, so making content lazy would not have
+helped (and the exact-identifier pass in hybrid search reads every chunk's content
+anyway). The wins were:
+
+- **`Chunk` is a hand-written slotted class** instead of ``@dataclass(frozen=True,
+  slots=True)``. Frozen dataclasses assign each field through ``object.__setattr__``:
+  building 9,578 chunks took 37 ms, now 19 ms. Equality and hashing are unchanged, so
+  chunks still work as dict keys.
+- **Chunk rows moved to an append-only log** (`chunks.log`, msgpack records, one record
+  per put and one per delete). Writes stay O(delta); reads are one file open plus a
+  single pass of msgpack's C ``Unpacker`` instead of a per-row LMDB cursor and Python
+  decode (~38 → ~15 ms). The log self-compacts once dead records pass a quarter of the
+  live rows.
+- **The vector id map is one file** (`vector_ids.bin`, msgpack array) instead of 9,578
+  LMDB keys: 35 → 4 ms to read, and the old ``vector_map`` database is deleted on the
+  first save after upgrading.
+- **Dropped the O(n) `has_id` validation** on load (a full pass of dict lookups, ~12 ms).
+
+The first run after upgrading rewrites the legacy LMDB chunk rows into the log and drops
+the redundant databases, so nothing has to be re-indexed by hand.
+
 ## [0.3.8] - Unreleased
 
 ### Added
